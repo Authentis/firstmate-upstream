@@ -168,9 +168,9 @@
 #                          rows do not feed this escalation; a mate whose
 #                          semantic busy class is exactly idle, whose agent is
 #                          alive, and whose composer is not pending is rung
-#                          once so its own home can drain, and the parent
-#                          notification is withheld until that same row stays
-#                          frozen for another stall interval; unknown or
+#                          once so its own home can drain and never raises
+#                          this parent alarm, because an unanswered steer is
+#                          covered by the steering-inbox ladder; unknown or
 #                          ring-unsafe panes keep the parent alarm; empty
 #                          inbox and a fresh child beacon are not idle proof;
 #                          the foreign queue itself stays read-only, and one
@@ -1186,7 +1186,8 @@ EOF
       [ -f "$ring_marker" ] && [ ! -L "$ring_marker" ] || return 1
       [ "$(cat "$ring_marker" 2>/dev/null || true)" = "$row_key" ] && already_rung=1
     fi
-    if [ "$already_rung" -eq 0 ] && secondmate_idle_ring_safe "$w"; then
+    if secondmate_idle_ring_safe "$w"; then
+      [ "$already_rung" -eq 0 ] || continue
       if secondmate_ring_to_drain "$task" "$w"; then
         fm_wake_secondmate_ring_marker_write "$task" "$row_key" || return 1
         fm_wake_secondmate_progress_marker_write "$task" "$now" "$row_key" || return 1

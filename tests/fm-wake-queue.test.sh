@@ -1188,11 +1188,11 @@ test_secondmate_busy_and_unknown_panes_are_not_rung() {
   pass "busy panes defer without a ring and unknown panes keep the parent alarm"
 }
 
-# After a proven-idle ring, the same leftover row is a genuine stall if the
-# child home does not drain it. The second stall interval must still surface.
-test_secondmate_genuine_stall_after_idle_ring_still_alarms() {
+# After a proven-idle ring, the same leftover row raises no parent alarm: an
+# idle mate with an empty steering inbox costs the parent no turn.
+test_secondmate_idle_ring_leftover_row_stays_silent() {
   local dir state sub fakebin row_before stall_count
-  dir=$(make_case secondmate-genuine-stall-after-ring)
+  dir=$(make_case secondmate-idle-ring-leftover)
   state="$dir/state"
   sub="$dir/secondmate"
   fakebin="$dir/fakebin"
@@ -1239,14 +1239,13 @@ test_secondmate_genuine_stall_after_idle_ring_still_alarms() {
     FM_STATE_OVERRIDE="$state" FM_FAKE_TMUX_SENT="$dir/sent" \
     FM_SECONDMATE_WAKE_STALL_SECS=1 FM_POLL=1 FM_SIGNAL_GRACE=0 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
-    secondmate_stall_watch_leg "$dir" "stall" alert
-  grep -F 'check: secondmate wake-loop stalled: mate=mate row=7 idle=2s' "$dir/watch-stall.out" >/dev/null \
-    || fail "a leftover row that survived the idle ring stayed hidden: $(cat "$dir/watch-stall.out")"
-  stall_count=$(grep -c 'secondmate-wake-loop-mate-' "$state/.wake-queue" || true)
-  [ "$stall_count" -eq 1 ] || fail "the genuine stall after a ring did not publish exactly one notification"
+    secondmate_stall_watch_leg "$dir" "stall" tick
+  ! grep -F 'secondmate wake-loop stalled' "$dir/watch-stall.out" >/dev/null \
+    || fail "an idle rung mate raised a parent alarm: $(cat "$dir/watch-stall.out")"
+  [ ! -s "$state/.wake-queue" ] || fail "an idle rung mate published a durable stall"
   cmp -s "$row_before" "$sub/state/.wake-queue" \
-    || fail "the parent alarm path rewrote the foreign queue"
-  pass "a leftover row that survives a proven-idle ring still surfaces as a genuine stall"
+    || fail "the silent path rewrote the foreign queue"
+  pass "a leftover row after a proven-idle ring stays silent for an idle mate"
 }
 
 test_secondmate_stall_marker_rejects_symlink() {
@@ -3909,7 +3908,7 @@ test_secondmate_long_lived_mate_mid_turn_is_not_a_stall
 test_secondmate_proven_idle_ring_lets_the_child_drain
 test_term_stops_a_watcher_blocked_in_the_drain_ring_idle_capture
 test_secondmate_busy_and_unknown_panes_are_not_rung
-test_secondmate_genuine_stall_after_idle_ring_still_alarms
+test_secondmate_idle_ring_leftover_row_stays_silent
 test_secondmate_stall_marker_rejects_symlink
 test_acknowledged_stall_publication_survives_pre_marker_crash
 test_empty_prefix_mate_preserves_other_mate_receipt
