@@ -1044,6 +1044,97 @@ test_secondmate_proven_idle_ring_lets_the_child_drain() {
   pass "a proven-idle leftover row is rung so the child home can drain without a parent alarm"
 }
 
+# A mate whose own readiness probe says it cannot receive wakes, with an empty
+# queue, is told once to run its checkpoint after the deaf interval, and a
+# later receptive reading ends the episode so a new one can nudge again.
+test_secondmate_deaf_nudge_steers_once_per_episode() {
+  local dir state sub fakebin inbox_rec count i pid
+  dir=$(make_case secondmate-deaf-nudge)
+  state="$dir/state"
+  sub="$dir/secondmate"
+  fakebin="$dir/fakebin"
+  mkdir -p "$sub/state" "$sub/bin"
+  printf 'mate\n' > "$sub/.fm-secondmate-home"
+  printf 'window=firstmate:fm-mate\nkind=secondmate\nharness=codex\nbackend=tmux\nhome=%s\n' \
+    "$sub" > "$state/mate.meta"
+  printf '#!/usr/bin/env bash\ncat "%s/ready.json"\n' "$dir" > "$sub/bin/fm-inbox.sh"
+  chmod +x "$sub/bin/fm-inbox.sh"
+  printf '{"schema": "fm-primary-ready.v1", "can_receive": false}\n' > "$dir/ready.json"
+  install_secondmate_alive_tmux "$fakebin"
+  install_secondmate_stall_date "$fakebin"
+  "$ROOT/bin/fm-busy-event.sh" arm "$state" mate >/dev/null \
+    || fail "could not arm the mate's busy contract"
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" mate idle --current-gen \
+    --source claude-hook --event stop >/dev/null \
+    || fail "could not mark the mate idle"
+  touch "$state/.secondmate-liveness-tick"
+
+  printf '1000\n' > "$dir/now"
+  PATH="$fakebin:$PATH" FM_FAKE_NOW_FILE="$dir/now" FM_HOME="$dir" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_STATE_OVERRIDE="$state" FM_FAKE_TMUX_SENT="$dir/sent" \
+    FM_SECONDMATE_DEAF_SECS=600 FM_SECONDMATE_DEAF_PROBE_SECS=0 \
+    FM_SECONDMATE_LIVENESS_SECS=99999999 FM_POLL=1 FM_SIGNAL_GRACE=0 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    "$WATCH" >"$dir/watch-deaf1.out" 2>"$dir/watch-deaf1.err" &
+  pid=$!
+  i=0
+  while [ "$i" -lt 100 ] && [ ! -s "$state/.secondmate-deaf-mate" ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -s "$state/.secondmate-deaf-mate" ] || fail "the first deaf reading was not stamped"
+  kill -TERM "$pid" 2>/dev/null || true
+  wait_for_exit "$pid" 50 || true
+  [ ! -s "$dir/sent" ] || fail "a mate was nudged before the deaf interval: $(cat "$dir/sent")"
+
+  printf '1601\n' > "$dir/now"
+  for _ in 1 2; do
+    PATH="$fakebin:$PATH" FM_FAKE_NOW_FILE="$dir/now" FM_HOME="$dir" FM_ROOT_OVERRIDE="$ROOT" \
+      FM_STATE_OVERRIDE="$state" FM_FAKE_TMUX_SENT="$dir/sent" \
+      FM_SECONDMATE_DEAF_SECS=600 FM_SECONDMATE_DEAF_PROBE_SECS=0 \
+      FM_SECONDMATE_LIVENESS_SECS=99999999 FM_POLL=1 FM_SIGNAL_GRACE=0 \
+      FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+      "$WATCH" >>"$dir/watch-deaf2.out" 2>>"$dir/watch-deaf2.err" &
+    pid=$!
+    i=0
+    while [ "$i" -lt 100 ] && [ ! -e "$state/.secondmate-deaf-nudged-mate" ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    sleep 1
+    kill -TERM "$pid" 2>/dev/null || true
+    wait_for_exit "$pid" 50 || true
+  done
+  [ -e "$state/.secondmate-deaf-nudged-mate" ] || fail "a deaf mate was not nudged after the interval"
+  count=0
+  for inbox_rec in "$state/mate.inbox/"*.msg; do
+    [ -f "$inbox_rec" ] || continue
+    count=$((count + 1))
+    grep -F 'bin/fm-watch-checkpoint.sh' "$inbox_rec" >/dev/null \
+      || fail "the deaf nudge does not name the checkpoint command: $(cat "$inbox_rec")"
+  done
+  [ "$count" -eq 1 ] || fail "expected one deaf nudge across repeated ticks, found $count"
+
+  printf '{"schema": "fm-primary-ready.v1", "can_receive": true}\n' > "$dir/ready.json"
+  PATH="$fakebin:$PATH" FM_FAKE_NOW_FILE="$dir/now" FM_HOME="$dir" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_STATE_OVERRIDE="$state" FM_FAKE_TMUX_SENT="$dir/sent" \
+    FM_SECONDMATE_DEAF_SECS=600 FM_SECONDMATE_DEAF_PROBE_SECS=0 \
+    FM_SECONDMATE_LIVENESS_SECS=99999999 FM_POLL=1 FM_SIGNAL_GRACE=0 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    "$WATCH" >"$dir/watch-deaf3.out" 2>"$dir/watch-deaf3.err" &
+  pid=$!
+  i=0
+  while [ "$i" -lt 100 ] && [ -e "$state/.secondmate-deaf-nudged-mate" ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  wait_for_exit "$pid" 50 || true
+  [ ! -e "$state/.secondmate-deaf-nudged-mate" ] && [ ! -e "$state/.secondmate-deaf-mate" ] \
+    || fail "a receptive reading did not end the deaf episode"
+  pass "a deaf mate is nudged once after the interval and recovery ends the episode"
+}
+
 # The idle proof that gates a drain ring reads the mate's pane. A TERM that
 # lands while that read is blocked must still stop the watcher at once and run
 # its cleanup, as it does for every other pane read.
@@ -3906,6 +3997,7 @@ test_secondmate_reprovisioned_queue_starts_a_fresh_interval
 test_secondmate_active_turn_defers_stall_until_the_turn_ends
 test_secondmate_long_lived_mate_mid_turn_is_not_a_stall
 test_secondmate_proven_idle_ring_lets_the_child_drain
+test_secondmate_deaf_nudge_steers_once_per_episode
 test_term_stops_a_watcher_blocked_in_the_drain_ring_idle_capture
 test_secondmate_busy_and_unknown_panes_are_not_rung
 test_secondmate_idle_ring_leftover_row_stays_silent

@@ -1085,14 +1085,15 @@ secondmate_idle_ring_safe() {  # <window>
 # intervention. The worker's ordinary wake-handling turn drains its own home's
 # wake queue; this parent never rewrites that foreign queue. 0 iff the ring
 # call returned 0.
-secondmate_ring_to_drain() {  # <task> <window>
-  local task=$1 w=$2 rec backend delivery_id
+secondmate_ring_to_drain() {  # <task> <window> [steer text]
+  local task=$1 w=$2 text=${3:-} rec backend delivery_id
+  [ -n "$text" ] || text="Drain pending rows in this home's wake queue, then resume idle supervision."
   backend=$(window_backend "$w")
   delivery_id=$(LC_ALL=C od -An -v -tx1 -N 8 /dev/urandom 2>/dev/null | tr -d ' \n') || return 1
   case "$delivery_id" in ''|*[!0-9a-f]*) return 1 ;; esac
   [ "${#delivery_id}" -eq 16 ] || return 1
   rec=$(fm_task_inbox_write "$STATE" "$task" \
-    "${FM_FROMFIRST_MARK}delivery=${delivery_id} Drain pending rows in this home's wake queue, then resume idle supervision." \
+    "${FM_FROMFIRST_MARK}delivery=${delivery_id} ${text}" \
     fire-and-forget) || return 1
   fm_task_inbox_ring "$backend" "$w" "$rec" "$(window_label "$w")" "$(window_harness "$w")"
 }
@@ -1208,6 +1209,82 @@ EOF
     fm_wake_secondmate_stall_receipt_write "$task" "$row_key" || return 1
     fm_wake_secondmate_stall_marker_write "$task" "$row_key" || return 1
     wake "$reason"
+  done
+  return 0
+}
+
+# Ring gate for the deaf nudge: the exact-idle gate above, except that a Codex
+# mate's busy class is always unknown (its semantic sources are unverified, see
+# fm_busy_codex_semantic_source), so for it a live agent and a composer that is
+# not proven pending, on top of the ten quiet minutes, are the proof of safety.
+# A busy or dead verdict still refuses for every harness.
+secondmate_deaf_ring_safe() {  # <meta> <window>
+  local meta=$1 w=$2 backend agent_state cstate verdict
+  secondmate_idle_ring_safe "$w" && return 0
+  case "$(fm_meta_get "$meta" harness)" in codex*) ;; *) return 1 ;; esac
+  verdict=$SECONDMATE_BUSY_CLASS
+  [ "$verdict" = unknown ] || return 1
+  backend=$(window_backend "$w")
+  agent_state=$(fm_backend_agent_state "$backend" "$w" 2>/dev/null || true)
+  [ "$agent_state" = alive ] || return 1
+  cstate=$(fm_backend_composer_state "$backend" "$w" "$(window_label "$w")" 2>/dev/null) || cstate=unknown
+  [ "$cstate" != pending ] || return 1
+  return 0
+}
+
+# A Codex mate has no background watcher: when a turn ends with no bounded
+# checkpoint running, nothing consumes its wake queue and `fm-inbox.sh ready`
+# reports can_receive=false, yet an empty queue never trips the stall tick above.
+# Probe each local mate's own readiness at most every DEAF_PROBE_SECS; once
+# can_receive has stayed false for DEAF_SECS, steer it once per episode, through
+# the same ring-safe path, to run its checkpoint. A readiness of true (or any
+# non-false reading) ends the episode.
+secondmate_deaf_nudge_tick() {
+  local now=$(( $(date +%s) )) deaf_secs=${FM_SECONDMATE_DEAF_SECS:-600} probe_secs=${FM_SECONDMATE_DEAF_PROBE_SECS:-60}
+  local meta task kind remote_host home probe_marker deaf_marker nudged_marker last since ready w
+  case "$deaf_secs" in ''|*[!0-9]*|0) deaf_secs=600 ;; esac
+  case "$probe_secs" in ''|*[!0-9]*) probe_secs=60 ;; esac
+  for meta in "$STATE"/*.meta; do
+    [ -e "$meta" ] || continue
+    kind=$(fm_meta_get "$meta" kind)
+    [ "$kind" = secondmate ] || continue
+    remote_host=$(fm_meta_get "$meta" remote_host)
+    [ -z "$remote_host" ] || continue
+    task=${meta##*/}
+    task=${task%.meta}
+    case "$task" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    home=$(fm_meta_get "$meta" home)
+    [ -n "$home" ] || continue
+    [ -f "$home/.fm-secondmate-home" ] && [ ! -L "$home/.fm-secondmate-home" ] || continue
+    [ "$(cat "$home/.fm-secondmate-home" 2>/dev/null || true)" = "$task" ] || continue
+    [ -x "$home/bin/fm-inbox.sh" ] || continue
+    probe_marker="$STATE/.secondmate-deaf-probe-$task"
+    deaf_marker="$STATE/.secondmate-deaf-$task"
+    nudged_marker="$STATE/.secondmate-deaf-nudged-$task"
+    last=$(fm_path_age "$probe_marker" 2>/dev/null || true)
+    case "$last" in ''|*[!0-9]*) ;; *) [ "$last" -ge "$probe_secs" ] || continue ;; esac
+    : > "$probe_marker" || return 1
+    ready=$(fm_run_timed 20 env -u FM_STATE_OVERRIDE "FM_HOME=$home" "$home/bin/fm-inbox.sh" ready </dev/null 2>/dev/null) || continue
+    if ! printf '%s' "$ready" | grep -Eq '"can_receive": ?false'; then
+      rm -f "$deaf_marker" "$nudged_marker"
+      continue
+    fi
+    since=$(cat "$deaf_marker" 2>/dev/null || true)
+    case "$since" in ''|*[!0-9]*) since= ;; esac
+    if [ -z "$since" ] || [ "$now" -lt "$since" ]; then
+      printf '%s\n' "$now" > "$deaf_marker" || return 1
+      rm -f "$nudged_marker"
+      continue
+    fi
+    [ $((now - since)) -ge "$deaf_secs" ] || continue
+    [ ! -e "$nudged_marker" ] || continue
+    w=$(fm_backend_target_of_meta "$meta")
+    secondmate_deaf_ring_safe "$meta" "$w" || continue
+    # One attempt per episode: the steer record is durable and the watcher
+    # re-rings an unacknowledged one, so a refused ring must not write another.
+    secondmate_ring_to_drain "$task" "$w" \
+      "Your wake consumer is not running. Run bin/fm-watch-checkpoint.sh now and keep calling it between turns, then take your open keys." || true
+    printf '%s\n' "$now" > "$nudged_marker" || return 1
   done
   return 0
 }
@@ -3834,6 +3911,10 @@ while :; do
   # the parent without consuming or rewriting the receiving home's record.
   secondmate_wake_stall_tick || {
     echo "watcher: secondmate wake-loop observation failed" >&2
+    exit 1
+  }
+  secondmate_deaf_nudge_tick || {
+    echo "watcher: secondmate deaf-nudge observation failed" >&2
     exit 1
   }
 
