@@ -333,7 +333,7 @@
 #   not marked. A ship or scout worktree that contains a `.beads` directory also
 #   receives `export BEADS_DB=<absolute worktree>/.beads/beads.db`, so a bare
 #   `br` in the lane writes the lane's tracker, never the primary clone's; a
-#   worktree without `.beads` gets no export.
+#   worktree without `.beads` is sent `unset BEADS_DB` instead.
 #   Only after this isolation check, every fresh ship or scout requires a clean
 #   task worktree. When an origin configuration is detected, spawn fetches it,
 #   resolves the current remote default branch (or uses --base-branch, described
@@ -7055,9 +7055,13 @@ if [ "$KIND" = ship ] || [ "$KIND" = scout ]; then
   spawn_send_text_line "$T" "export FM_TASK_ID=$ID"
   # A worktree carrying its own .beads tracker gets BEADS_DB pointed at that
   # worktree's database, so a bare `br` in the lane can never resolve to the
-  # primary clone's tracker export. A worktree without .beads is skipped.
-  if SPAWN_BEADS_WT=$(cd "$WT" 2>/dev/null && pwd -P) && [ -d "$SPAWN_BEADS_WT/.beads" ]; then
+  # primary clone's tracker export. A worktree without .beads gets an explicit
+  # unset instead, so an ambient BEADS_DB in the pane (or one the allowlist floor
+  # would forward) can never point such a lane at another tracker.
+  if SPAWN_BEADS_WT=$(cd -- "$WT" 2>/dev/null && pwd -P) && [ -d "$SPAWN_BEADS_WT/.beads" ]; then
     spawn_send_text_line "$T" "export BEADS_DB=$(shell_quote "$SPAWN_BEADS_WT/.beads/beads.db")"
+  else
+    spawn_send_text_line "$T" "unset BEADS_DB"
   fi
 fi
 # Send through the exact channel that already ships GOTMPDIR, so every backend
