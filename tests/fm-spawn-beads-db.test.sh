@@ -70,6 +70,7 @@ $launch"
 }
 
 install_probe() {  # <fakebin>
+  # shellcheck disable=SC2016
   printf '#!/bin/sh\nprintf "%%s\\n" "${BEADS_DB-unset}"\n' > "$1/codex"
   chmod +x "$1/codex"
 }
@@ -276,7 +277,7 @@ $launch") || fail "relaunch ($variant): the replacement launch failed to run"
     if [ "$variant" = beads ]; then
       want="$(cd "$wt" && pwd -P)/.beads/beads.db"
     else
-      want=unset
+      want="unset"
     fi
     assert_equals "$want" "$seen" "relaunch ($variant): replacement agent must see the lane's BEADS_DB state"
   done
