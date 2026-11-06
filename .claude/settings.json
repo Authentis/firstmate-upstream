@@ -1,4 +1,13 @@
 {
+  "enabledPlugins": {
+    "superpowers@claude-plugins-official": false,
+    "frontend-design@claude-plugins-official": false,
+    "code-review@claude-plugins-official": false,
+    "code-simplifier@claude-plugins-official": false,
+    "feature-dev@claude-plugins-official": false,
+    "codex@openai-codex": false,
+    "claude-md-management@claude-plugins-official": false
+  },
   "hooks": {
     "SessionStart": [
       {
