@@ -50,33 +50,25 @@
 #              plane's per-backend absence
 #              proof (fm_control_endpoint_absence_verdict) before anything is
 #              claimed about it, because `missing` also covers an endpoint that
-#              is merely unreachable from this seat. That proof exists only on
-#              HERDR, whose reads are scoped to the session the record names,
-#              and REX, whose never-reused ids answer a structured not-found
-#              from the server the record names: proven gone reports `endpoint-gone` rather than
-#              `already-stopped`, because the endpoint this verb normally
-#              preserves did not survive; a pane that turns out to be there and
-#              idle is the ordinary `already-stopped`; one whose agent is back
-#              takes the ordinary interrupt-then-exit path. A tmux `missing`
-#              always REFUSES: a task record carries no socket identity for its
-#              endpoint, so this verb cannot tell a destroyed window from one on
-#              a tmux server it cannot address, and it will not claim a stop it
-#              cannot see.
+#              is merely unreachable from this seat. Proven gone reports
+#              `endpoint-gone` rather than `already-stopped`, because the
+#              endpoint this verb normally preserves did not survive; a pane
+#              that turns out to be there and idle is the ordinary
+#              `already-stopped`; one whose agent is back takes the ordinary
+#              interrupt-then-exit path. A tmux `missing` that the shared
+#              proof cannot establish as gone REFUSES rather than claim a
+#              stop it cannot see; fm_control_endpoint_absence_verdict owns
+#              its per-backend rules, including tmux's process evidence.
 #   relaunch   Transactionally replace the running agent with a new one, in the
 #              SAME worktree - and the same endpoint whenever that endpoint
 #              still exists - on the same or a newly chosen
 #              harness/model/effort - so switching harness is one ordinary use
-#              of this verb. When the recorded endpoint is instead proven gone -
-#              a Herdr pane or workspace destroyed in churn, or a Rex block or
-#              session gone with its server - the launch owner re-creates one in
-#              that worktree, in the herdr session the record names (Rex: the
-#              recorded session while it survives, otherwise the ordinary Rex
-#              placement), and the task's record rebinds to it; that is how a task
-#              whose terminal was destroyed is reclaimed by the home that owns
-#              it, rather than being stranded with a parked approval nobody can
-#              answer. Reclaim is HERDR- and REX-ONLY for the reason `exit` gives above:
-#              a tmux `missing` cannot be proven absent from a task record, so
-#              it refuses.
+#              of this verb. When the recorded endpoint is instead proven gone,
+#              the launch owner re-creates one in that worktree and the task's
+#              record rebinds to it; a missing tmux endpoint over a dirty
+#              worktree refuses first. fm_control_endpoint_absence_verdict owns
+#              the proof shared with `exit`; docs/agent-control.md's reclaim
+#              section owns backend-specific placement and recovery limits.
 #              Outside a matching keyed secondmate pin, an explicit `default`
 #              model or effort clears that axis for the replacement.
 #              With no explicit axis, a secondmate
@@ -825,7 +817,7 @@ do_exit() {
       # "destroyed" with "unreachable from this seat". Route it through the
       # control plane's one absence proof - the same one the relaunch gate uses
       # - and report what that proof actually established, never more.
-      absence=$(fm_control_endpoint_absence_verdict "$BACKEND" "$T" "$META")
+      absence=$(fm_control_endpoint_absence_verdict "$BACKEND" "$T" "$META" "$ID" "$WT")
       case "${absence%%$'\t'*}" in
         gone)
           # Proven gone, so the agent that lived in it went with it: exit's
@@ -834,6 +826,8 @@ do_exit() {
           # verb normally preserves did not survive. The worktree and every
           # uncommitted change are untouched, and `relaunch` re-creates the
           # endpoint from here.
+          [ -z "${absence#*$'\t'}" ] \
+            || echo "note: task $ID's recorded endpoint $T is proven absent; ${absence#*$'\t'}" >&2
           printf 'endpoint-gone'
           return 0
           ;;
@@ -1265,6 +1259,7 @@ relaunch_catalog_check() {  # <harness> <model> <effort>
 # CHECKPOINT_LINES with the journal lines describing what it proved, and
 # refuses outright when any of it cannot be established.
 CHECKPOINT_LINES=()
+CHECKPOINT_DIRTY=
 safe_checkpoint() {
   local wt_real wt_top wt_top_real head head_ref head_ref_status status_output dirty children marker child_meta
   CHECKPOINT_LINES=()
@@ -1298,6 +1293,7 @@ safe_checkpoint() {
     dirty=no
   fi
   CHECKPOINT_LINES+=("worktree_head=$head" "worktree_dirty=$dirty")
+  CHECKPOINT_DIRTY=$dirty
   if [ "$KIND" = secondmate ]; then
     # A secondmate's own crewmates outlive its relaunch: they run in their own
     # endpoints, and the relaunched secondmate reconciles them from its home's
@@ -1393,6 +1389,13 @@ do_relaunch() {
     note_line="note=none"
   fi
   safe_checkpoint
+  # A tmux reclaim re-creates the window around whatever the dead agent left in
+  # the worktree, and no surviving agent can say what uncommitted changes there
+  # mean, so a missing tmux endpoint over a dirty worktree refuses before
+  # anything is journaled or stopped.
+  if [ "$BACKEND" = tmux ] && [ "$CHECKPOINT_DIRTY" = yes ] && [ "$(agent_state)" = missing ]; then
+    die "task $ID's tmux endpoint $T reads 'missing' and its worktree $WT has uncommitted changes no live agent can account for; refusing to reclaim. Commit or otherwise account for those changes, then retry '$VERB'"
+  fi
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
   journal_write checkpoint "${CHECKPOINT_LINES[@]}" "$note_line"

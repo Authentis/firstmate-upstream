@@ -80,13 +80,12 @@
 #   ADOPTED as-is, while an endpoint PROVEN gone is RE-CREATED in the recorded
 #   worktree and the republished record rebinds the task to it. That proof is
 #   its own step, because a backend's `missing` also covers an endpoint that is
-#   merely unreachable from here - and it is only available on HERDR, which must
-#   still read the recorded pane as gone once that session's server is running
-#   again. A tmux `missing` always refuses: a task record carries no socket
-#   identity for its endpoint, so no read here can tell a destroyed window from
-#   one on a tmux server this process cannot address. An endpoint that turns out
-#   to have survived refuses too. The worktree is reused untouched either way; a
-#   rebind is a recovery, never a teardown. Only a crewmate or scout rebinds: a
+#   merely unreachable from here. bin/fm-control-lib.sh's
+#   fm_control_endpoint_absence_verdict owns the Herdr and tmux proofs,
+#   including process-evidence exclusions and accepted unreadable directories.
+#   A surviving agent or an unproven absence refuses. The worktree is reused
+#   untouched either way; a rebind is a recovery, never a teardown.
+#   Only a crewmate or scout rebinds: a
 #   secondmate whose endpoint is gone is respawned by its own owner
 #   (`--secondmate`, driven by the session-start liveness sweep).
 #   Every fresh ship/scout launch and replacement explicitly enters the recorded
@@ -1568,6 +1567,7 @@ RELAUNCH_REPLACEMENT_BUSY_GEN=
 RELAUNCH_REPLACEMENT_HARNESS=
 RELAUNCH_REPLACEMENT_STATE=
 RELAUNCH_REPLACEMENT_WT=
+RELAUNCH_REPLACEMENT_WID=
 CONFIG_INHERIT_LOCK=
 CONFIG_INHERIT_LOCK_HELD=0
 GIT_HOOKS_DIR=
@@ -1617,12 +1617,17 @@ spawn_orca_reclaim_launch_file() {
 
 spawn_abort_cleanup() {
   local status=$?
-  if [ "$RELAUNCH_REPLACEMENT_PENDING" = 1 ] &&
-    [ "$SPAWN_META_PUBLISH_STARTED" = 1 ] &&
+  if [ "$SPAWN_META_PUBLISH_STARTED" = 1 ] &&
     [ -n "$SPAWN_META_TMP" ] &&
     [ ! -e "$SPAWN_META_TMP" ] &&
     [ ! -L "$SPAWN_META_TMP" ]; then
     RELAUNCH_REPLACEMENT_PENDING=0
+    RELAUNCH_REPLACEMENT_WID=
+  fi
+  if [ -n "$RELAUNCH_REPLACEMENT_WID" ]; then
+    tmux kill-window -t "$RELAUNCH_REPLACEMENT_WID" 2>/dev/null ||
+      echo "warning: could not remove unused replacement window $RELAUNCH_REPLACEMENT_WID after aborted relaunch of $ID" >&2
+    RELAUNCH_REPLACEMENT_WID=
   fi
   if [ "$RELAUNCH_REPLACEMENT_PENDING" = 1 ]; then
     RELAUNCH_REPLACEMENT_PENDING=0
@@ -2306,16 +2311,15 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # Two states are agent-free, and both license a relaunch:
   #   dead    - the endpoint exists and confidently holds no agent. The
   #             endpoint is ADOPTED, so the task keeps its exact address.
-  #   missing - the endpoint itself is gone. There is no endpoint AND therefore
-  #             no agent, so a relaunch cannot adopt it: it CREATES a fresh
-  #             endpoint in the recorded worktree and the published record
-  #             rebinds to it.
+  #   missing - only after the shared absence proof below establishes no
+  #             surviving task agent. The launch creates a fresh endpoint in
+  #             the recorded worktree and the published record rebinds to it.
   # `missing` is NOT one state, and that is what the duplicate-agent argument
   # turns on. fm_backend_agent_state's per-backend `missing` conflates "the
   # endpoint was DESTROYED" with "the endpoint is UNREACHABLE from here right
   # now", and an unreachable endpoint can still hold the live agent this
   # relaunch would duplicate. So absence is PROVEN before it may rebind, never
-  # inferred from a failed read - and only HERDR and REX can prove it:
+  # inferred from a failed read:
   #   herdr - the recorded session's server is started, and the recorded pane is
   #           RE-READ through that session's own socket. `dead` means the pane
   #           survived the restart and is adopted after all; `alive` means the
@@ -2327,12 +2331,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
   #           `unreadable` is rechecked too, because a stopped Rex server
   #           reads as unreachable to a read that never starts it
   #           (fm_control_absence_recheck_applies owns that rule).
-  #   tmux  - REFUSES, always. A task record carries no socket identity for its
-  #           endpoint, and a server-wide inventory describes only the server
-  #           this process addresses, so no read available here can tell "gone"
-  #           from "on a server I cannot see". A tmux `missing` therefore stays
-  #           as deadlocked as it was before this change - deliberately, and
-  #           with the reason stated rather than guessed past.
+  #   tmux  - proves it from the AGENT rather than the window, because a task
+  #           record carries no socket identity for its endpoint; the
+  #           process-evidence exceptions live with the verdict.
   # Every transient or self-contradicting read stays `unreadable`/`ambiguous`
   # and refuses as it always did (bin/fm-backend.sh's fm_backend_agent_state
   # owns that vocabulary). The proof itself lives in one place for the whole
@@ -2340,9 +2341,13 @@ if [ "$RELAUNCH" -eq 1 ]; then
   # `relaunch` cannot reach two different answers about one endpoint.
   RELAUNCH_STATE=$(fm_backend_agent_state "$BACKEND" "$RELAUNCH_TARGET")
   if fm_control_absence_recheck_applies "$BACKEND" "$RELAUNCH_STATE"; then
-    RELAUNCH_ABSENCE=$(fm_control_endpoint_absence_verdict "$BACKEND" "$RELAUNCH_TARGET" "$RELAUNCH_META")
+    RELAUNCH_ABSENCE=$(fm_control_endpoint_absence_verdict "$BACKEND" "$RELAUNCH_TARGET" "$RELAUNCH_META" "$ID" "$(fm_meta_get "$RELAUNCH_META" worktree)")
     case "${RELAUNCH_ABSENCE%%$'\t'*}" in
-      gone) RELAUNCH_STATE=missing ;;
+      gone)
+        RELAUNCH_STATE=missing
+        [ -z "${RELAUNCH_ABSENCE#*$'\t'}" ] \
+          || echo "note: task $ID's recorded endpoint $RELAUNCH_TARGET is proven absent; ${RELAUNCH_ABSENCE#*$'\t'}" >&2
+        ;;
       dead) RELAUNCH_STATE=dead ;;
       alive) RELAUNCH_STATE=alive ;;
       *)
@@ -4590,6 +4595,20 @@ EOF
     T=$(fm_backend_rex_target "$FM_REX_TASK_SESSION_ID" "$FM_REX_TASK_BLOCK_ID")
     SES=${T%%:*}
     WT_TARGET=$T
+  elif [ "$BACKEND" = tmux ]; then
+    # The recorded endpoint is authoritatively gone (the gate above rebinds
+    # only on a PROVEN-gone endpoint; fm_control_endpoint_absence_verdict owns
+    # that proof), so there is nothing to adopt: create ONE fresh fm-<id>
+    # window, opened directly in the recorded worktree, in the session a fresh
+    # spawn from this seat would use. The record published below writes
+    # window= from these values, which is the whole rebind - the task id,
+    # brief, branch, worktree, armed poll and status log are untouched, and no
+    # branch is cut or switched.
+    SES=$(fm_backend_tmux_container_ensure)
+    T="$SES:$W"
+    WID=$(fm_backend_tmux_create_task "$SES" "$W" "$WT") || exit 1
+    RELAUNCH_REPLACEMENT_WID=$WID
+    WT_TARGET="$WID"
   else
     # The recorded endpoint is authoritatively gone, so there is nothing to
     # adopt: create ONE fresh endpoint for the same task, opened directly in the
@@ -4599,8 +4618,8 @@ EOF
     #
     # Herdr reaches here only on a PROVEN-gone pane: its every read is scoped to
     # the session the record names (fm_control_endpoint_absence_verdict owns
-    # that argument). tmux and every secondmate were already refused, and rex
-    # took the branch above, so there is no dispatch left to make.
+    # that argument). Every secondmate was already refused, and rex and tmux
+    # took the branches above, so there is no dispatch left to make.
     #
     # This deliberately uses the FLAT container shape rather than Herdr's
     # presentation projection: projection is a presentation-only layout that is
@@ -6708,6 +6727,7 @@ if [ "$RELAUNCH" -eq 1 ]; then
     exit 1
   fi
   RELAUNCH_REPLACEMENT_PENDING=0
+  RELAUNCH_REPLACEMENT_WID=
   SPAWN_META_PUBLISH_STARTED=0
   SPAWN_META_TMP=
 fi
