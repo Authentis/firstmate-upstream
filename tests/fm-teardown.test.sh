@@ -5343,6 +5343,10 @@ test_own_autonomous_run_is_left_alone() {
 
 test_leaked_worktree_process_is_reaped() {
   local case_dir rc pid
+  if ! command -v lsof >/dev/null 2>&1; then
+    pass "leaked-process-reap skipped: this check needs lsof, which is absent on this host"
+    return 0
+  fi
   case_dir=$(make_case leaked-process-reap)
   write_meta "$case_dir" no-mistakes ship
   land_shippable_commit "$case_dir"
@@ -5397,6 +5401,143 @@ test_leaked_tasktmp_process_is_reaped() {
   pass "a leaked descendant process rooted under the task's per-task tasktmp is reaped by teardown too"
 }
 
+test_pids_with_cwd_under_proc_fallback_without_lsof() {
+  local case_dir path_without_lsof proc out rc got
+  case_dir=$(make_case pids-cwd-nolsof)
+  path_without_lsof=$(make_path_without_lsof "$case_dir")
+  PATH="$path_without_lsof" command -v lsof >/dev/null 2>&1 \
+    && fail "pids-cwd-nolsof: fixture path unexpectedly exposes lsof"
+  proc="$case_dir/fake-proc"
+  mkdir -p "$case_dir/wt/sub" "$case_dir/other" "$proc/101" "$proc/202" "$proc/303" "$case_dir/emptyproc/1"
+  ln -s "$case_dir/wt" "$proc/101/cwd"
+  ln -s "$case_dir/wt/sub" "$proc/202/cwd"
+  ln -s "$case_dir/other" "$proc/303/cwd"
+  sed -n '/^pids_with_cwd_under() {/,/^}/p' "$ROOT/bin/fm-teardown.sh" > "$case_dir/fn.sh"
+  [ -s "$case_dir/fn.sh" ] || fail "pids-cwd-nolsof: could not load pids_with_cwd_under"
+
+  rc=0
+  # The scan runs in a child shell, so plant that shell's own pid as a holder.
+  out=$(PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$proc" bash -c \
+    '. "$1"; mkdir -p "$FM_PROC_ROOT_OVERRIDE/$$"; ln -s "$2" "$FM_PROC_ROOT_OVERRIDE/$$/cwd"; pids_with_cwd_under "$2"' \
+    _ "$case_dir/fn.sh" "$case_dir/wt") || rc=$?
+  expect_code 0 "$rc" "pids-cwd-nolsof: scan should succeed"
+  got=$(printf '%s\n' "$out" | sort | tr '\n' ' ')
+  [ "$got" = "101 202 " ] \
+    || fail "pids-cwd-nolsof: expected holders '101 202 ' (303 excluded), got '$got'"
+
+  rc=0
+  PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/emptyproc" bash -c \
+    '. "$1"; pids_with_cwd_under "$2"' _ "$case_dir/fn.sh" "$case_dir/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "pids-cwd-nolsof: no readable cwd link must refuse"
+
+  rc=0
+  PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/no-such-proc" bash -c \
+    '. "$1"; pids_with_cwd_under "$2"' _ "$case_dir/fn.sh" "$case_dir/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "pids-cwd-nolsof: missing /proc must refuse"
+
+  # The scan's own pid must not prove readability: with only the caller's own
+  # cwd link present there is nothing readable, so it must refuse.
+  rc=0
+  PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/selfproc" bash -c \
+    '. "$1"; mkdir -p "$FM_PROC_ROOT_OVERRIDE/$$"; ln -s "$2" "$FM_PROC_ROOT_OVERRIDE/$$/cwd"; pids_with_cwd_under "$2"' \
+    _ "$case_dir/fn.sh" "$case_dir/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "pids-cwd-nolsof: only the caller's own cwd link must not count as a readable scan"
+
+  # By design a pid whose cwd cannot be read (other uid, non-dumpable) is skipped,
+  # as lsof skips pids it cannot inspect; the holder that is readable is still found.
+  mkdir -p "$case_dir/mixproc/101" "$case_dir/mixproc/404"
+  ln -s "$case_dir/wt" "$case_dir/mixproc/101/cwd"
+  rc=0
+  PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/mixproc" bash -c \
+    '. "$1"; pids_with_cwd_under "$2"' _ "$case_dir/fn.sh" "$case_dir/wt" >/dev/null 2> "$case_dir/skip.err" || rc=$?
+  [ "$rc" -eq 0 ] || fail "pids-cwd-nolsof: an unreadable cwd must be skipped, not refuse the scan"
+  # The skipped same-user pid is counted and named on stderr so a missed holder can be traced.
+  assert_grep "skipped 1 same-user pid(s) with unreadable cwd: 404" "$case_dir/skip.err" \
+    "pids-cwd-nolsof: the skipped same-user pid was not listed on stderr"
+
+  # A non-numeric entry must be ignored and never printed.
+  mkdir -p "$case_dir/mixproc/1foo"
+  ln -s "$case_dir/wt" "$case_dir/mixproc/1foo/cwd"
+  rc=0
+  out=$(PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/mixproc" bash -c \
+    '. "$1"; pids_with_cwd_under "$2"' _ "$case_dir/fn.sh" "$case_dir/wt") || rc=$?
+  expect_code 0 "$rc" "pids-cwd-nolsof: a non-numeric entry must not refuse the scan"
+  [ "$out" = "101" ] || fail "pids-cwd-nolsof: expected only holder 101 (non-numeric entry ignored), got '$out'"
+  pass "without lsof the cwd scan falls back to /proc and still refuses when it cannot read"
+}
+
+test_reap_gate_without_lsof_uses_proc_or_process_group() {
+  local case_dir path_without_lsof proc rc err
+  case_dir=$(make_case reap-gate-nolsof)
+  path_without_lsof=$(make_path_without_lsof "$case_dir")
+  PATH="$path_without_lsof" command -v lsof >/dev/null 2>&1 \
+    && fail "reap-gate-nolsof: fixture path unexpectedly exposes lsof"
+  proc="$case_dir/fake-proc"
+  mkdir -p "$proc/101" "$case_dir/wt"
+  ln -s "$case_dir/wt" "$proc/101/cwd"
+  {
+    sed -n '/^proc_cwd_scan_available() {/,/^}/p' "$ROOT/bin/fm-teardown.sh"
+    sed -n '/^reap_task_worktree_processes() {/,/^}/p' "$ROOT/bin/fm-teardown.sh"
+  } > "$case_dir/gate.sh"
+  [ -s "$case_dir/gate.sh" ] || fail "reap-gate-nolsof: could not load the reap functions"
+  # The process scan itself is stubbed to find no holders so only the
+  # lsof-or-/proc gate is exercised.
+  # shellcheck disable=SC2016
+  local driver='. "$1"; WT=/wt ID=task-x1
+    task_pids_under_roots() { TASK_PIDS=; return 0; }
+    reap_task_backend_process_group() { echo FALLBACK-USED; }
+    reap_task_worktree_processes worktree /wt'
+
+  rc=0
+  err=$(PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$proc" bash -c "$driver" _ "$case_dir/gate.sh" 2>&1) || rc=$?
+  expect_code 0 "$rc" "reap-gate-nolsof: a readable /proc must satisfy the gate"
+  case "$err" in *FALLBACK-USED*) fail "reap-gate-nolsof: /proc scan was bypassed: $err" ;; esac
+
+  # The caller's own cwd link must not satisfy the gate.
+  mkdir -p "$case_dir/selfonly"
+  rc=0
+  err=$(PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/selfonly" bash -c \
+    'mkdir -p "$FM_PROC_ROOT_OVERRIDE/$$"; ln -s /wt "$FM_PROC_ROOT_OVERRIDE/$$/cwd"; '"$driver" _ "$case_dir/gate.sh" 2>&1) || rc=$?
+  expect_code 0 "$rc" "reap-gate-nolsof: own-pid-only /proc must fall back, not fail"
+  case "$err" in *FALLBACK-USED*) ;; *) fail "reap-gate-nolsof: only the caller's own cwd link must not satisfy the gate: $err" ;; esac
+
+  rc=0
+  err=$(PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/no-proc" bash -c "$driver" _ "$case_dir/gate.sh" 2>&1) || rc=$?
+  expect_code 0 "$rc" "reap-gate-nolsof: neither lsof nor /proc must use the process-group fallback"
+  case "$err" in *FALLBACK-USED*) ;; *) fail "reap-gate-nolsof: process-group fallback not used: $err" ;; esac
+  pass "without lsof the reap gate uses a readable /proc and falls back to the process group with neither"
+}
+
+test_leaked_worktree_process_is_reaped_without_lsof() {
+  local case_dir rc pid path_without_lsof
+  case_dir=$(make_case leaked-process-reap-nolsof)
+  write_meta "$case_dir" no-mistakes ship
+  land_shippable_commit "$case_dir"
+  path_without_lsof=$(make_path_without_lsof "$case_dir")
+  PATH="$path_without_lsof" command -v lsof >/dev/null 2>&1 \
+    && fail "leaked-process-reap-nolsof: fixture path unexpectedly exposes lsof"
+
+  # Same shape as the lsof-backed worktree test, but found by the /proc scan.
+  ( cd "$case_dir/wt" && exec sleep 300 ) &
+  pid=$!
+  disown
+  sleep 0.3
+  kill -0 "$pid" 2>/dev/null || fail "leaked-process-reap-nolsof: setup sleeper did not start"
+
+  rc=0
+  FM_TEARDOWN_TEST_PATH="$path_without_lsof" \
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "leaked-process-reap-nolsof: teardown should succeed using the /proc scan"
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    fail "leaked-process-reap-nolsof: leaked worktree process survived teardown"
+  fi
+  assert_grep "reaping leaked worktree process" "$case_dir/stderr" \
+    "leaked-process-reap-nolsof: teardown did not report reaping the leaked process"
+  pass "without lsof a leaked worktree process is found by the /proc scan and reaped"
+}
+
 test_lsof_absent_reaps_tmux_process_group() {
   local case_dir rc pid path_without_lsof
   case_dir=$(make_case lsof-absent-process-group-reap)
@@ -5421,7 +5562,7 @@ EOF
   chmod +x "$case_dir/fakebin/tmux"
 
   rc=0
-  FM_TEARDOWN_TEST_PATH="$path_without_lsof" \
+  FM_TEARDOWN_TEST_PATH="$path_without_lsof" FM_PROC_ROOT_OVERRIDE="$case_dir/no-proc" \
     run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
   expect_code 0 "$rc" "lsof-absent-process-group-reap: teardown should succeed"
@@ -5510,6 +5651,10 @@ SH
 
 test_exec_changed_process_is_still_reaped() {
   local case_dir rc pid marker done_flag survived=0
+  if [ -z "$REAL_LSOF_FOR_TEST" ]; then
+    pass "exec-changed-process skipped: this check wraps the real lsof, which is absent on this host"
+    return 0
+  fi
   case_dir=$(make_case exec-changed-process)
   write_meta "$case_dir" no-mistakes ship
   land_shippable_commit "$case_dir"
@@ -6339,6 +6484,7 @@ EOF
 
   rc=0
   FM_HOME="$case_dir" FM_TEARDOWN_TEST_PATH="${path_without_lsof:-$PATH}" \
+    FM_PROC_ROOT_OVERRIDE="${path_without_lsof:+$case_dir/no-proc}" \
     run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
   if [ "$shape" = missing-lsof ]; then
@@ -6896,6 +7042,9 @@ test_own_autonomous_run_is_left_alone
 test_leaked_worktree_process_is_reaped
 test_leaked_tasktmp_process_is_reaped
 test_lsof_absent_reaps_tmux_process_group
+test_pids_with_cwd_under_proc_fallback_without_lsof
+test_reap_gate_without_lsof_uses_proc_or_process_group
+test_leaked_worktree_process_is_reaped_without_lsof
 test_lsof_error_refuses_before_removal
 test_reused_pid_identity_is_not_force_killed
 test_exec_changed_process_is_still_reaped

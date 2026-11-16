@@ -16,6 +16,9 @@
 # deleting the branch, scrubbing files, or returning the slot. Ordinary endpoint
 # and process cleanup still applies. A missing copy is not refused: absence
 # alone supplies neither the gone-state proof nor a backup.
+# Process cleanup finds leaked cwd holders with lsof, or without it by scanning
+# /proc/<pid>/cwd (pids_with_cwd_under); it uses the backend process-group
+# fallback only when neither is available, and refuses when a scan cannot run.
 # The return itself is `treehouse return --if-lease-id <id>`, with --force added
 # only for an explicit --force teardown or a scout; otherwise a slot left with
 # files after the safety checks is refused by treehouse instead of reset. A
@@ -2681,6 +2684,39 @@ pids_with_cwd_under() {  # <dir>
   local dir=$1 out pid path line
   [ -n "$dir" ] && [ -d "$dir" ] || return 0
   dir=$(cd "$dir" && pwd -P) || return 1
+  if ! command -v lsof >/dev/null 2>&1; then
+    # No lsof (for example a host where it cannot be installed): scan
+    # <proc>/<pid>/cwd with the same match rule. Return 1 when /proc is missing
+    # or no other process's cwd link is readable, so an unprovable result never
+    # reads as 'no holders'. A pid whose cwd cannot be read is skipped by design,
+    # as lsof skips pids it cannot inspect: other-uid and non-dumpable processes
+    # (systemd --user, gpg-agent, containers) cannot be told apart from a holder,
+    # and refusing on them would refuse on every host. This script's own pids are
+    # skipped before readability is judged, so they cannot prove the scan works.
+    local proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc} d cwd seen=0 hits= skipped=0 skipped_pids=
+    [ -d "$proc_root" ] || return 1
+    for d in "$proc_root"/[0-9]*; do
+      pid=${d##*/}
+      case "$pid" in ''|*[!0-9]*) continue ;; esac
+      [ "$pid" != "$$" ] && [ "$pid" != "${BASHPID:-$$}" ] || continue
+      if ! cwd=$(readlink "$d/cwd" 2>/dev/null); then
+        # Other-uid pids are skipped silently; a same-uid pid is listed on
+        # stderr below so a missed holder can be traced.
+        [ -d "$d" ] && [ -O "$d" ] && { skipped=$((skipped + 1)); skipped_pids="$skipped_pids $pid"; }
+        continue
+      fi
+      seen=1
+      case "$cwd" in
+        "$dir"|"$dir"/*) hits="$hits$pid
+" ;;
+      esac
+    done
+    [ "$seen" = 1 ] || return 1
+    [ "$skipped" -eq 0 ] \
+      || echo "warning: /proc scan skipped $skipped same-user pid(s) with unreadable cwd:$skipped_pids" >&2
+    [ -z "$hits" ] || printf '%s' "$hits"
+    return 0
+  fi
   out=$(lsof -a -d cwd -Fpn 2>/dev/null) || return 1
   [ -n "$out" ] || return 0
   pid=
@@ -2736,6 +2772,20 @@ task_process_identity_matches() {  # <pid> <identity>
 
 task_pid_list_contains() {  # <pid-list> <pid>
   printf '%s\n' "$1" | grep -Fxq "$2"
+}
+
+# True when a /proc/<pid>/cwd scan can run here: the proc root exists and at
+# least one cwd link in it is readable (the same proof pids_with_cwd_under uses).
+proc_cwd_scan_available() {
+  local proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc} d pid
+  [ -d "$proc_root" ] || return 1
+  for d in "$proc_root"/[0-9]*; do
+    pid=${d##*/}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    [ "$pid" != "$$" ] && [ "$pid" != "${BASHPID:-$$}" ] || continue
+    readlink "$d/cwd" >/dev/null 2>&1 && return 0
+  done
+  return 1
 }
 
 task_pids_under_roots() {  # <dir>...
@@ -2805,13 +2855,13 @@ reap_task_backend_process_group() {  # <label>
 # - both unique per task and never shared - before either is removed. TERM
 # first, then KILL after a short grace period for anything still alive; a
 # process that exits on its own between the two passes is simply absent from
-# the recheck. A missing lsof uses the backend process-group fallback; an lsof
-# scan error refuses before destructive teardown.
+# the recheck. Without lsof a /proc cwd scan is used; with neither, the backend
+# process-group fallback runs; a scan error refuses before destructive teardown.
 reap_task_worktree_processes() {  # <label> <dir>...
   local label=$1 pids pid identity current_pids i pass=1 max_passes=3
   local -a tracked_pids tracked_identities remaining_pids remaining_identities
   shift
-  if ! command -v lsof >/dev/null 2>&1; then
+  if ! command -v lsof >/dev/null 2>&1 && ! proc_cwd_scan_available; then
     reap_task_backend_process_group "$label"
     return 0
   fi
