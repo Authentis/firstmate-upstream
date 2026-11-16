@@ -2529,6 +2529,7 @@ _fm_composer_muse_tips() {
     '/tasks shows workflows, subagents and terminals in one place' \
     '/loop 10m <prompt> schedules a recurring prompt' \
     'Ctrl+B sends the selected task to the background queue' \
+    'ctrl+alt(option)+b sends the selected task to the background queue' \
     '/skills browses ready-made skills for repeatable procedures' \
     '/plugins marketplace installs new commands and skills' \
     '/effort adjusts reasoning depth vs speed' \

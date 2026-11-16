@@ -1506,6 +1506,13 @@ test_matrix_live_idle_prompts_read_cursorless() {
   mon=$(cat "$fx/muse-monitor-placeholder.ansi")
   assert_screen "muse monitor tip on tmux" empty "$CAPS_TMUX" "$mon" "$(cat "$fx/muse-monitor-placeholder.cursor")" "$muse_id"
   assert_screen "muse monitor tip on herdr" empty "$CAPS_STYLED" "$mon" '' "$muse_id"
+  local bgq bgq_text='ctrl+alt(option)+b sends the selected task to the background queue'
+  bgq=$(cat "$fx/muse-bgqueue-placeholder.ansi")
+  assert_screen "muse background-queue hint (live Z4 capture) on tmux" empty "$CAPS_TMUX" "$bgq" "$(cat "$fx/muse-bgqueue-placeholder.cursor")" "$muse_id"
+  assert_screen "muse background-queue hint on herdr" empty "$CAPS_STYLED" "$bgq" '' "$muse_id"
+  assert_screen "muse background-queue hint without a muse identity stays pending" pending "$CAPS_STYLED" "$bgq" '' "$(printf 'claude\tidle')"
+  assert_screen "muse background-queue hint plus text stays pending" pending "$CAPS_STYLED" "${bgq//"$bgq_text"/$bgq_text now}" '' "$muse_id"
+  assert_screen "muse background-queue hint prefix stays pending" pending "$CAPS_STYLED" "${bgq//"$bgq_text"/ctrl+alt(option)+b sends}" '' "$muse_id"
   assert_screen "muse monitor tip without a muse identity stays pending" pending "$CAPS_STYLED" "$mon" '' "$(printf 'claude\tidle')"
   tips=(
     'Type @ to search and insert workspace file paths'
@@ -1526,6 +1533,7 @@ test_matrix_live_idle_prompts_read_cursorless() {
     '/tasks shows workflows, subagents and terminals in one place'
     '/loop 10m <prompt> schedules a recurring prompt'
     'Ctrl+B sends the selected task to the background queue'
+    'ctrl+alt(option)+b sends the selected task to the background queue'
     '/skills browses ready-made skills for repeatable procedures'
     '/plugins marketplace installs new commands and skills'
     '/effort adjusts reasoning depth vs speed'
