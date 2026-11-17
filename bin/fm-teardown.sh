@@ -2693,7 +2693,7 @@ pids_with_cwd_under() {  # <dir>
     # (systemd --user, gpg-agent, containers) cannot be told apart from a holder,
     # and refusing on them would refuse on every host. This script's own pids are
     # skipped before readability is judged, so they cannot prove the scan works.
-    local proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc} d cwd seen=0 hits= skipped=0 skipped_pids=
+    local proc_root=${FM_PROC_ROOT_OVERRIDE:-/proc} d cwd seen=0 hits='' skipped=0 skipped_pids=''
     [ -d "$proc_root" ] || return 1
     for d in "$proc_root"/[0-9]*; do
       pid=${d##*/}
