@@ -1095,7 +1095,7 @@ test_merged_pr_with_later_local_commit_is_preserved_then_torn_down() {
   assert_grep "$case_dir/data/bundles/task-x1.bundle" "$case_dir/stdout" "preserve-merged: no preserve line naming the bundle"
   [ "$(git -C "$case_dir/origin.git" rev-parse refs/heads/preserve/fm/task-x1)" = "$local_head" ] \
     || fail "preserve-merged: origin preserve ref does not hold the local head"
-  git bundle verify "$case_dir/data/bundles/task-x1.bundle" >/dev/null 2>&1 \
+  git -C "$case_dir/project" bundle verify "$case_dir/data/bundles/task-x1.bundle" >/dev/null 2>&1 \
     || fail "preserve-merged: kept bundle does not verify"
   [ "$(git -C "$case_dir/origin.git" rev-parse refs/heads/main)" != "$local_head" ] \
     || fail "preserve-merged: the default branch was pushed to"
@@ -1221,7 +1221,7 @@ test_merged_pr_preserve_bundle_destination_collisions_are_skipped() {
   [ ! -e "$case_dir/missing-target" ] || fail "preserve-bundle-collide: dangling symlink was followed"
   kept="$base/task-x1-${local_head:0:12}.3.bundle"
   [ -f "$kept" ] && [ ! -L "$kept" ] || fail "preserve-bundle-collide: no regular kept bundle at the first free name"
-  git bundle verify "$kept" >/dev/null 2>&1 || fail "preserve-bundle-collide: kept bundle does not verify"
+  git -C "$case_dir/project" bundle verify "$kept" >/dev/null 2>&1 || fail "preserve-bundle-collide: kept bundle does not verify"
   git bundle list-heads "$kept" | grep -q "^$local_head HEAD" || fail "preserve-bundle-collide: kept bundle does not list HEAD"
   assert_grep "$kept" "$case_dir/stdout" "preserve-bundle-collide: no preserve line naming the kept bundle"
   pass "preserve bundle skips taken file, directory and symlink destinations and verifies the kept file"
@@ -4380,7 +4380,7 @@ test_teardown_keepref_coexists_with_bundle_and_preserve_ref() {
   add_gh_pr_merged_for_head "$case_dir" "$pr_head"
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
   expect_code 0 "$rc" "keepref-preserve: teardown should succeed"$'\n'"$(cat "$case_dir/stderr")"
-  git bundle verify "$case_dir/data/bundles/task-x1.bundle" >/dev/null 2>&1 \
+  git -C "$case_dir/project" bundle verify "$case_dir/data/bundles/task-x1.bundle" >/dev/null 2>&1 \
     || fail "keepref-preserve: bundle missing or invalid"
   [ "$(git -C "$case_dir/origin.git" rev-parse refs/heads/preserve/fm/task-x1)" = "$local_head" ] \
     || fail "keepref-preserve: origin preserve ref missing"
@@ -6296,7 +6296,7 @@ EOF
     else
       assert_absent "$case_dir/state/task-x1.meta" "pool-lease-$scenario: teardown kept record"
       if [ "$scenario" != own ]; then
-        git bundle verify "$case_dir/data/bundles/task-x1.bundle" >/dev/null 2>&1 \
+        git -C "$case_dir/project" bundle verify "$case_dir/data/bundles/task-x1.bundle" >/dev/null 2>&1 \
           || fail "pool-lease-$scenario: missing verified backup"
         git bundle list-heads "$case_dir/data/bundles/task-x1.bundle" | grep -q "^$head " \
           || fail "pool-lease-$scenario: backup lost lane head"
@@ -6343,7 +6343,7 @@ test_gone_pool_listing_with_landed_work_is_backed_up_and_torn_down() {
     "gone-pool-landed: teardown left the task record behind"
   bundle="$case_dir/data/bundles/task-x1.bundle"
   assert_present "$bundle" "gone-pool-landed: no backup bundle was written"
-  git bundle verify "$bundle" >/dev/null 2>&1 \
+  git -C "$case_dir/project" bundle verify "$bundle" >/dev/null 2>&1 \
     || fail "gone-pool-landed: backup bundle does not verify"
   git bundle list-heads "$bundle" 2>/dev/null | grep -q "^$head " \
     || fail "gone-pool-landed: backup bundle does not list the branch head"
@@ -6357,6 +6357,103 @@ test_gone_pool_listing_with_landed_work_is_backed_up_and_torn_down() {
   [ "$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)" = fm/task-x1 ] \
     || fail "gone-pool-landed: teardown mutated the abandoned copy"
   pass "a clean landed copy whose pool listing is gone is backed up, then torn down records-only"
+}
+
+# Set up a gone-pool lane in slot 9 whose copy teardown backs up; echoes the copy.
+gone_pool_backup_case() {
+  local case_dir=$1 wt
+  wt=$(move_case_to_pool_slot "$case_dir" 9)
+  write_meta "$case_dir" no-mistakes ship "$wt"
+  printf '%s\n' "lease_id=b628dfffc115d18c8894e221d00390cb" >> "$case_dir/state/task-x1.meta"
+  printf '%s\n' "task=task-x1" "home=$case_dir" > "$case_dir/pool/9/.fm-slot-owner"
+  add_treehouse_missing_pool_listing "$case_dir"
+  printf '%s\n' "$wt"
+}
+
+# A lane one commit ahead of a large origin/main history is bundled as a delta:
+# the bundle is far smaller than the full history and restores the lane head,
+# with its content, into a fresh clone of origin's main that never saw the lane.
+test_gone_pool_backup_bundle_is_a_delta_over_origin_main() {
+  local case_dir wt rc head bundle i delta_size full_size restore
+  case_dir=$(make_case gone-pool-delta)
+  wt=$(gone_pool_backup_case "$case_dir")
+  for i in 1 2 3 4; do
+    head -c 262144 /dev/urandom > "$wt/history-$i.bin"
+    git -C "$wt" add -- "history-$i.bin"
+    git -C "$wt" -c user.email=t@t -c user.name=t commit -q -m "history $i"
+  done
+  git -C "$wt" push -q origin HEAD:main
+  git -C "$wt" fetch -q origin
+  printf 'lane work\n' > "$wt/lane.txt"
+  git -C "$wt" add -- lane.txt
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q -m "lane work"
+  git -C "$wt" push -q origin fm/task-x1
+  head=$(git -C "$wt" rev-parse HEAD)
+
+  set +e
+  FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "gone-pool-delta: teardown should back up and complete"$'\n'"$(cat "$case_dir/stderr")"
+  bundle="$case_dir/data/bundles/task-x1.bundle"
+  assert_present "$bundle" "gone-pool-delta: no backup bundle was written"
+  git -C "$wt" bundle verify "$bundle" >/dev/null 2>&1 \
+    || fail "gone-pool-delta: backup bundle does not verify"
+  git -C "$wt" bundle list-heads "$bundle" 2>/dev/null | grep -q "^$head " \
+    || fail "gone-pool-delta: backup bundle does not list the lane head"
+  git -C "$wt" bundle create -q "$case_dir/full.bundle" HEAD >/dev/null 2>&1
+  delta_size=$(wc -c < "$bundle")
+  full_size=$(wc -c < "$case_dir/full.bundle")
+  [ "$((delta_size * 20))" -lt "$full_size" ] \
+    || fail "gone-pool-delta: bundle is $delta_size bytes against $full_size for the full history"
+  restore="$case_dir/restore"
+  git clone -q --no-local --single-branch --branch main "$case_dir/origin.git" "$restore"
+  ! git -C "$restore" cat-file -e "$head^{commit}" 2>/dev/null \
+    || fail "gone-pool-delta: the fresh clone already holds the lane head, so the restore proves nothing"
+  git -C "$restore" fetch -q "$bundle" "HEAD:refs/heads/restored" \
+    || fail "gone-pool-delta: the bundle does not fetch into a fresh clone of origin main"
+  [ "$(git -C "$restore" rev-parse refs/heads/restored)" = "$head" ] \
+    || fail "gone-pool-delta: the restored ref is not the lane head"
+  [ "$(git -C "$restore" show refs/heads/restored:lane.txt)" = "lane work" ] \
+    || fail "gone-pool-delta: the restored head lacks the lane content"
+  git -C "$restore" fsck --strict >/dev/null 2>&1 || fail "gone-pool-delta: the restored clone fails fsck"
+  pass "a gone-pool backup is a small delta over origin main that restores into a fresh clone"
+}
+
+# A lane head that shares no history with origin/main has no base to exclude,
+# so its backup falls back to a full, standalone bundle.
+test_gone_pool_backup_bundle_without_merge_base_is_full_history() {
+  local case_dir wt rc head bundle
+  case_dir=$(make_case gone-pool-no-base)
+  wt=$(gone_pool_backup_case "$case_dir")
+  git -C "$wt" checkout -q --orphan unrelated
+  git -C "$wt" read-tree --empty
+  git -C "$wt" clean -fdq
+  printf 'unrelated\n' > "$wt/unrelated.txt"
+  git -C "$wt" add -- unrelated.txt
+  git -C "$wt" -c user.email=t@t -c user.name=t commit -q -m "unrelated root"
+  git -C "$wt" branch -q -M fm/task-x1
+  git -C "$wt" push -q -f origin fm/task-x1
+  head=$(git -C "$wt" rev-parse HEAD)
+  ! git -C "$wt" merge-base "$head" refs/remotes/origin/main >/dev/null 2>&1 \
+    || fail "gone-pool-no-base: the lane head still shares history with origin/main"
+
+  set +e
+  FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "gone-pool-no-base: teardown should back up and complete"$'\n'"$(cat "$case_dir/stderr")"
+  bundle="$case_dir/data/bundles/task-x1.bundle"
+  assert_present "$bundle" "gone-pool-no-base: no backup bundle was written"
+  git -C "$wt" bundle verify "$bundle" 2>&1 | grep -q 'complete history' \
+    || fail "gone-pool-no-base: the bundle is not a complete-history bundle"
+  git clone -q "$bundle" "$case_dir/standalone" \
+    || fail "gone-pool-no-base: the full bundle does not clone on its own"
+  [ "$(git -C "$case_dir/standalone" rev-parse HEAD)" = "$head" ] \
+    || fail "gone-pool-no-base: the standalone clone is not the lane head"
+  pass "a gone-pool backup with no merge base falls back to a full standalone bundle"
 }
 
 test_gone_pool_listing_with_unpushed_work_refuses() {
@@ -6498,7 +6595,7 @@ EOF
     "record-only-receipt: teardown left the task record behind"
   bundle="$case_dir/data/bundles/task-x1.bundle"
   assert_present "$bundle" "record-only-receipt: no backup bundle was written"
-  git bundle verify "$bundle" >/dev/null 2>&1 \
+  git -C "$case_dir/project" bundle verify "$bundle" >/dev/null 2>&1 \
     || fail "record-only-receipt: backup bundle does not verify"
   git bundle list-heads "$bundle" 2>/dev/null | grep -q "^$head " \
     || fail "record-only-receipt: backup bundle does not list the recorded head"
@@ -6974,6 +7071,8 @@ test_gh_error_and_content_absent_refuses
 test_invalid_pool_inventory_refuses_before_cleanup
 test_missing_pool_lease_uses_backup_without_returning_slot
 test_gone_pool_listing_with_landed_work_is_backed_up_and_torn_down
+test_gone_pool_backup_bundle_is_a_delta_over_origin_main
+test_gone_pool_backup_bundle_without_merge_base_is_full_history
 test_gone_pool_listing_with_unpushed_work_refuses
 test_gone_pool_listing_with_dirty_work_refuses
 test_record_only_bg_receipt_lane_is_backed_up_and_torn_down

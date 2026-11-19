@@ -1884,6 +1884,27 @@ work_is_landed() {
   content_in_default
 }
 
+# Print the bundle excludes for <head>: its merge-base with origin's default
+# branch (refs/remotes/origin/main, else refs/remotes/origin/HEAD), or <head>'s
+# parents when <head> is already on that branch, so restoring the bundle needs
+# a clone of origin that holds that base. Only when no base resolves (no such
+# ref, unrelated history, or a root commit) is the full history bundled.
+teardown_bundle_excludes() {  # <repo-dir> <head>: prints ^<sha> lines, or nothing for a full bundle
+  local repo=$1 head=$2 ref base parent
+  for ref in refs/remotes/origin/main refs/remotes/origin/HEAD; do
+    base=$(git -C "$repo" merge-base "$head" "$ref" 2>/dev/null) && [ -n "$base" ] && break
+    base=
+  done
+  [ -n "$base" ] || return 0
+  if [ "$base" != "$head" ]; then
+    printf '^%s\n' "$base"
+    return 0
+  fi
+  for parent in $(git -C "$repo" rev-parse "$head^@" 2>/dev/null); do
+    printf '^%s\n' "$parent"
+  done
+}
+
 # Write a verified git bundle of <head> from <repo-dir> into the task's bundle
 # directory, rotating past taken names. The bundled revision is <rev>, which
 # must name a ref (a bare sha refuses with an empty bundle; FETCH_HEAD works,
@@ -1892,13 +1913,15 @@ work_is_landed() {
 # backing up the wrong commit. Prints the kept bundle path; refuses when the
 # bundle cannot be created or verified. A bundle that fails final verification
 # is kept in place and refused, never deleted, since the shared directory may
-# hold another writer's file.
+# hold another writer's file. The bundle is a delta over teardown_bundle_excludes.
 teardown_write_verified_bundle() {  # <repo-dir> <head> <rev>
-  local repo=$1 head=$2 rev=$3 tmp bundle candidate
+  local repo=$1 head=$2 rev=$3 tmp bundle candidate excludes
   [ -n "$repo" ] && [ -n "$head" ] && [ -n "$rev" ] || return 1
   mkdir -p "$DATA/bundles" 2>/dev/null || return 1
   tmp="$DATA/bundles/$ID.bundle.tmp.$$"
-  if ! git -C "$repo" bundle create "$tmp" "$rev" >/dev/null 2>&1 \
+  excludes=$(teardown_bundle_excludes "$repo" "$head")
+  # shellcheck disable=SC2086 # each exclude is one ^<40-hex> word
+  if ! git -C "$repo" bundle create "$tmp" "$rev" $excludes >/dev/null 2>&1 \
       || ! git -C "$repo" bundle verify "$tmp" >/dev/null 2>&1; then
     rm -f "$tmp"
     return 1
