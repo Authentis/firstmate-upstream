@@ -6456,6 +6456,37 @@ test_gone_pool_backup_bundle_without_merge_base_is_full_history() {
   pass "a gone-pool backup with no merge base falls back to a full standalone bundle"
 }
 
+# A lane head already contained in origin's main needs no backup bundle:
+# origin holds every object, so teardown skips the bundle, says why, and
+# still completes. Without the skip this writes task-x1.bundle and fails.
+test_gone_pool_backup_skipped_when_head_on_origin_main() {
+  local case_dir wt rc head
+  case_dir=$(make_case gone-pool-on-main)
+  wt=$(gone_pool_backup_case "$case_dir")
+  git -C "$wt" -c user.email=t@t -c user.name=t \
+    commit -q --allow-empty -m "lane work"
+  git -C "$wt" push -q origin HEAD:fm/task-x1
+  git -C "$wt" push -q origin HEAD:main
+  git -C "$wt" fetch -q origin
+  head=$(git -C "$wt" rev-parse HEAD)
+  git -C "$wt" merge-base --is-ancestor "$head" refs/remotes/origin/main \
+    || fail "gone-pool-on-main: the fixture head is not contained in origin/main"
+
+  set +e
+  FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "gone-pool-on-main: teardown should complete without a bundle"$'\n'"$(cat "$case_dir/stderr")"
+  assert_absent "$case_dir/data/bundles/task-x1.bundle" \
+    "gone-pool-on-main: a backup bundle was written although the head is on origin/main"
+  assert_grep "already contained in origin's default branch" "$case_dir/stderr" \
+    "gone-pool-on-main: stderr did not give the one-line skip reason"
+  assert_grep "no bundle written" "$case_dir/stdout" \
+    "gone-pool-on-main: stdout did not report the skipped backup"
+  pass "a gone-pool backup is skipped with one clear line when the head is on origin/main"
+}
+
 test_gone_pool_listing_with_unpushed_work_refuses() {
   local case_dir wt rc
   case_dir=$(make_case gone-pool-unpushed)
@@ -6660,6 +6691,9 @@ if [ "${1:-}" = --gone-state ]; then
   test_invalid_pool_inventory_refuses_before_cleanup
   test_missing_pool_lease_uses_backup_without_returning_slot
   test_gone_pool_listing_with_landed_work_is_backed_up_and_torn_down
+  test_gone_pool_backup_bundle_is_a_delta_over_origin_main
+  test_gone_pool_backup_bundle_without_merge_base_is_full_history
+  test_gone_pool_backup_skipped_when_head_on_origin_main
   test_gone_pool_listing_with_unpushed_work_refuses
   test_gone_pool_listing_with_dirty_work_refuses
   test_record_only_bg_receipt_lane_is_backed_up_and_torn_down
@@ -7073,6 +7107,7 @@ test_missing_pool_lease_uses_backup_without_returning_slot
 test_gone_pool_listing_with_landed_work_is_backed_up_and_torn_down
 test_gone_pool_backup_bundle_is_a_delta_over_origin_main
 test_gone_pool_backup_bundle_without_merge_base_is_full_history
+test_gone_pool_backup_skipped_when_head_on_origin_main
 test_gone_pool_listing_with_unpushed_work_refuses
 test_gone_pool_listing_with_dirty_work_refuses
 test_record_only_bg_receipt_lane_is_backed_up_and_torn_down

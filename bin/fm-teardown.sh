@@ -1905,18 +1905,34 @@ teardown_bundle_excludes() {  # <repo-dir> <head>: prints ^<sha> lines, or nothi
   done
 }
 
+# True when <head> needs no backup bundle because origin's default branch
+# already contains it: every object the bundle would carry is on the remote.
+teardown_head_on_origin_default() {  # <repo-dir> <head>: 0 when no bundle is needed
+  local repo=$1 head=$2 ref
+  for ref in refs/remotes/origin/main refs/remotes/origin/HEAD; do
+    git -C "$repo" merge-base --is-ancestor "$head" "$ref" 2>/dev/null && return 0
+  done
+  return 1
+}
+
 # Write a verified git bundle of <head> from <repo-dir> into the task's bundle
 # directory, rotating past taken names. The bundled revision is <rev>, which
 # must name a ref (a bare sha refuses with an empty bundle; FETCH_HEAD works,
 # and then the bundle records that name rather than HEAD). The kept bundle is
 # verified to contain <head>, so a ref that moved mid-write refuses instead of
 # backing up the wrong commit. Prints the kept bundle path; refuses when the
-# bundle cannot be created or verified. A bundle that fails final verification
-# is kept in place and refused, never deleted, since the shared directory may
-# hold another writer's file. The bundle is a delta over teardown_bundle_excludes.
+# bundle cannot be created or verified. Returns 2 without writing anything when
+# the head is already contained in origin's default branch. A bundle that fails
+# final verification is kept in place and refused, never deleted, since the
+# shared directory may hold another writer's file. The bundle is a delta over
+# teardown_bundle_excludes.
 teardown_write_verified_bundle() {  # <repo-dir> <head> <rev>
   local repo=$1 head=$2 rev=$3 tmp bundle candidate excludes
   [ -n "$repo" ] && [ -n "$head" ] && [ -n "$rev" ] || return 1
+  if teardown_head_on_origin_default "$repo" "$head"; then
+    echo "Skipping backup bundle: $head is already contained in origin's default branch." >&2
+    return 2
+  fi
   mkdir -p "$DATA/bundles" 2>/dev/null || return 1
   tmp="$DATA/bundles/$ID.bundle.tmp.$$"
   excludes=$(teardown_bundle_excludes "$repo" "$head")
@@ -1954,7 +1970,7 @@ teardown_write_verified_bundle() {  # <repo-dir> <head> <rev>
 
 # Merged-lane preservation: see the script header for the safety contract.
 preserve_merged_lane_commits() {
-  local branch=$1 target view state head ref bundle remote_line remote_sha left
+  local branch=$1 target view state head ref bundle remote_line remote_sha left rc
   [ -n "$branch" ] && [ "$branch" != HEAD ] || return 1
   git -C "$WT" remote get-url origin >/dev/null 2>&1 || return 1
   if [ -n "$PR_URL" ]; then
@@ -1978,7 +1994,13 @@ preserve_merged_lane_commits() {
     echo "Preserve ref $ref already exists on origin with different content; not overwriting it." >&2
     return 1
   fi
-  bundle=$(teardown_write_verified_bundle "$WT" "$head" HEAD) || return 1
+  rc=0
+  bundle=$(teardown_write_verified_bundle "$WT" "$head" HEAD) || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    bundle=
+  elif [ "$rc" -ne 0 ]; then
+    return 1
+  fi
   if [ -z "$remote_sha" ]; then
     # Creation-only: an empty expected value makes the remote accept the push
     # only while the ref is absent, so a ref that appeared after the lookup above
@@ -1989,7 +2011,11 @@ preserve_merged_lane_commits() {
     || git -C "$WT" update-ref "refs/remotes/origin/preserve/$branch" "$head" 2>/dev/null || return 1
   left=$(git -C "$WT" log --oneline HEAD --not "${REAL_REMOTES[@]}" -- 2>/dev/null) || return 1
   [ -z "$left" ] || return 1
-  echo "Preserved unpublished commits of merged-PR lane $ID: ref origin/preserve/$branch, bundle $bundle"
+  if [ -n "$bundle" ]; then
+    echo "Preserved unpublished commits of merged-PR lane $ID: ref origin/preserve/$branch, bundle $bundle"
+  else
+    echo "Preserved unpublished commits of merged-PR lane $ID: ref origin/preserve/$branch, no bundle needed (head already on origin's default branch)"
+  fi
   return 0
 }
 
@@ -1997,7 +2023,7 @@ preserve_merged_lane_commits() {
 # Returns TEARDOWN_WORKTREE_SAFETY_LOCK_BLOCKED when a git index.lock blocks
 # inspection and is not provably stale, so the caller can clear it and retry.
 teardown_backup_gone_pool_slot() {
-  local dirty unpushed branch head bundle
+  local dirty unpushed branch head bundle rc
   inspectable_git_worktree "$WT" || {
     echo "REFUSED: worktree $WT is missing or not an inspectable git worktree, so its head cannot be verified; nothing was changed" >&2
     return 1
@@ -2034,16 +2060,21 @@ teardown_backup_gone_pool_slot() {
       return 1
     fi
   fi
-  bundle=$(teardown_write_verified_bundle "$WT" "$head" HEAD) || {
+  rc=0
+  bundle=$(teardown_write_verified_bundle "$WT" "$head" HEAD) || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "Preserved gone-pool-slot lane $ID: head already on origin's default branch, no bundle written"
+  elif [ "$rc" -ne 0 ]; then
     echo "REFUSED: could not write a verified backup bundle of $head for $ID; nothing was changed" >&2
     return 1
-  }
-  echo "Preserved gone-pool-slot lane $ID: bundle $bundle"
+  else
+    echo "Preserved gone-pool-slot lane $ID: bundle $bundle"
+  fi
 }
 
 # Record-only proof and backup: see the script header for the safety contract.
 teardown_backup_record_only_lane() {
-  local pr_head n head view state remainder forge_head bundle
+  local pr_head n head view state remainder forge_head bundle rc
   [ -n "$PR_URL" ] || {
     echo "REFUSED: record_only lane $ID records no pr=, so its branch head cannot be verified; nothing was changed" >&2
     return 1
@@ -2094,11 +2125,16 @@ teardown_backup_record_only_lane() {
     echo "REFUSED: $PR_URL for record_only lane $ID names head ${forge_head:0:12}, not the recorded ${pr_head:0:12}; nothing was changed" >&2
     return 1
   }
-  bundle=$(teardown_write_verified_bundle "$PROJ" "$head" FETCH_HEAD) || {
+  rc=0
+  bundle=$(teardown_write_verified_bundle "$PROJ" "$head" FETCH_HEAD) || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "Preserved record_only lane $ID: head already on origin's default branch, no bundle written"
+  elif [ "$rc" -ne 0 ]; then
     echo "REFUSED: could not write a verified backup bundle of $head for $ID; nothing was changed" >&2
     return 1
-  }
-  echo "Preserved record_only lane $ID: bundle $bundle"
+  else
+    echo "Preserved record_only lane $ID: bundle $bundle"
+  fi
 }
 
 # The completion links this teardown already holds locally. A scout's
