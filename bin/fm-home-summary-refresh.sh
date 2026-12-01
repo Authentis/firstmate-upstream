@@ -19,6 +19,11 @@
 # (default 60 seconds). No reader can observe temporary output through the
 # ledger path.
 #
+# A refresh that exceeds its deadline writes state/.home-summary-backoff, and
+# later refreshes skip, before taking the lock or running the snapshot, until FM_HOME_SUMMARY_BACKOFF seconds (default 600; 0 disables) have
+# passed. A skip prints one line naming the stamp and the seconds left, then
+# exits zero with --best-effort and 75 without it. A successful publication clears the stamp.
+#
 # With --best-effort, a failure is appended to the bounded home-local
 # state/.home-summary-refresh.log when available, with stderr as the bounded
 # fallback, and the command exits zero. Session start, watcher, spawn, and
@@ -40,6 +45,8 @@ REFRESH_LOCK="$STATE/.home-summary-refresh.lock"
 ERROR_LOG_MAX_BYTES=${FM_HOME_SUMMARY_ERROR_LOG_MAX_BYTES:-65536}
 HOME_SUMMARY_TIMEOUT=${FM_HOME_SUMMARY_TIMEOUT:-60}
 HOME_SUMMARY_IF_IDLE=${FM_HOME_SUMMARY_IF_IDLE:-0}
+HOME_SUMMARY_BACKOFF=${FM_HOME_SUMMARY_BACKOFF:-600}
+BACKOFF_STAMP="$STATE/.home-summary-backoff"
 BEST_EFFORT=0
 HOME_SUMMARY_MODE=parent
 HOME_SUMMARY_ERROR=
@@ -72,6 +79,9 @@ case "$ERROR_LOG_MAX_BYTES" in
 esac
 case "$HOME_SUMMARY_TIMEOUT" in
   ''|*[!0-9]*|0) HOME_SUMMARY_TIMEOUT=60 ;;
+esac
+case "$HOME_SUMMARY_BACKOFF" in
+  ''|*[!0-9]*) HOME_SUMMARY_BACKOFF=600 ;;
 esac
 case "$HOME_SUMMARY_IF_IDLE" in
   0|1) ;;
@@ -217,13 +227,30 @@ fi
 
 if [ "$HOME_SUMMARY_MODE" = parent ]; then
   attempt_stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || attempt_stamp=
+  if [ "$HOME_SUMMARY_BACKOFF" -gt 0 ]; then
+    backoff_at=
+    [ ! -r "$BACKOFF_STAMP" ] || backoff_at=$(tr -dc "0-9" < "$BACKOFF_STAMP" 2>/dev/null || true)
+    now_epoch=$(date +%s 2>/dev/null || true)
+    if [ -n "$backoff_at" ] && [ -n "$now_epoch" ] \
+      && [ "$now_epoch" -ge "$backoff_at" ] \
+      && [ $((now_epoch - backoff_at)) -lt "$HOME_SUMMARY_BACKOFF" ]; then
+      printf 'fm-home-summary-refresh: backed off after a deadline failure; skipping refresh (stamp %s, %s seconds left)\n' \
+        "$BACKOFF_STAMP" "$((HOME_SUMMARY_BACKOFF - (now_epoch - backoff_at)))" >&2
+      [ "$BEST_EFFORT" -eq 1 ] && exit 0
+      exit 75
+    fi
+  fi
   if fm_run_timed "$HOME_SUMMARY_TIMEOUT" env \
     FM_HOME_SUMMARY_WORKER_BEST_EFFORT="$BEST_EFFORT" \
     FM_HOME_SUMMARY_IF_IDLE="$HOME_SUMMARY_IF_IDLE" \
     "$SCRIPT_DIR/fm-home-summary-refresh.sh" --_worker; then
+    rm -f -- "$BACKOFF_STAMP" 2>/dev/null || true
     exit 0
   else
     refresh_rc=$?
+  fi
+  if [ "$refresh_rc" -eq 124 ] && [ "$HOME_SUMMARY_BACKOFF" -gt 0 ]; then
+    date +%s > "$BACKOFF_STAMP" 2>/dev/null || true
   fi
   if [ "$BEST_EFFORT" -eq 1 ]; then
     if [ "$refresh_rc" -eq 124 ]; then

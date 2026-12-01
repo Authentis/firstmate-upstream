@@ -372,6 +372,153 @@ fm_harness_pid_alive() {
   fm_harness_process_matches "$comm" "$args"
 }
 
+# --- pid-reuse identity ------------------------------------------------------
+# A pid alone never identifies an agent: the kernel reissues pids, so a pid
+# observed earlier can belong to an unrelated process by decision time. The
+# readers below expose the live identity surfaces, and
+# fm_harness_pid_same_agent is their ONE comparison owner for the herdr
+# death close (backends/herdr.sh), which compares through it instead of
+# comparing pids. Scope: lease, lock and launch paths have no callers of it;
+# lock liveness stays pid+comm via fm_harness_pid_alive, so those paths are
+# NOT covered by this comparison. Tests replay a reuse deterministically through FM_PROC_ROOT_OVERRIDE
+# (honoured only together with FM_TEST_MODE=1), which points the readers at
+# a fabricated proc tree; production sets neither.
+
+# The process-table root the readers below consult. Production always reads
+# the live tree: FM_PROC_ROOT_OVERRIDE points at a fabricated tree only
+# together with FM_TEST_MODE=1, so a stray override in a production
+# environment is ignored rather than trusted.
+fm_proc_root() {  # -> /proc, or the test override under FM_TEST_MODE=1
+  if [ "${FM_TEST_MODE:-0}" = 1 ] && [ -n "${FM_PROC_ROOT_OVERRIDE:-}" ]; then
+    printf '%s\n' "$FM_PROC_ROOT_OVERRIDE"
+  else
+    printf '/proc\n'
+  fi
+}
+
+# Print the live start identity of <pid>: `starttime=<ticks>[@<boot-id>]`
+# from /proc/<pid>/stat field 22 (clock ticks since boot; the boot id pins
+# the identity across a reboot, where tick counts alone could collide), or
+# `lstart=<date>` from ps where /proc is absent (macOS; pinned to C locale
+# and UTC like the wake library's identity reads). The comm field may itself
+# contain spaces or parentheses, so the fields are split after the LAST ')'.
+# A pid whose start cannot be read (dead, zombie, or unreadable table) is
+# refused, never guessed at.
+fm_proc_starttime_for_pid() {  # <pid>
+  local pid=$1 proc_root stat_line rest value boot boot_file
+  local IFS=$' \t\n'
+  local -a stat_fields
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  proc_root=$(fm_proc_root)
+  if [ -r "$proc_root/$pid/stat" ]; then
+    stat_line=$(cat "$proc_root/$pid/stat" 2>/dev/null) || return 1
+    case "$stat_line" in *'('*')'*) ;; *) return 1 ;; esac
+    rest=${stat_line##*)}
+    read -r -a stat_fields <<< "$rest"
+    [ "${#stat_fields[@]}" -ge 20 ] || return 1
+    case "${stat_fields[19]}" in ''|*[!0-9]*) return 1 ;; esac
+    boot=
+    boot_file=$proc_root/sys/kernel/random/boot_id
+    if [ -r "$boot_file" ]; then
+      boot=$(tr -d '[:space:]' < "$boot_file" 2>/dev/null) || boot=
+      case "$boot" in ''|*[!0-9a-fA-F-]*) boot= ;; esac
+    fi
+    if [ -n "$boot" ]; then
+      printf 'starttime=%s@%s\n' "${stat_fields[19]}" "$boot"
+    else
+      printf 'starttime=%s\n' "${stat_fields[19]}"
+    fi
+    return 0
+  fi
+  value=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null) || return 1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  [ -n "$value" ] || return 1
+  case "$value" in *$'\n'*|*$'\r'*) return 1 ;; esac
+  printf 'lstart=%s\n' "$value"
+}
+
+# Print the live command line of <pid> with NUL separators flattened to
+# spaces (trailing separator trimmed), or the ps argv where /proc is absent.
+# An empty command line (kernel thread, zombie) is refused.
+fm_proc_cmdline_for_pid() {  # <pid>
+  local pid=$1 proc_root cmdline
+  local IFS=$' \t\n'
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  proc_root=$(fm_proc_root)
+  if [ -r "$proc_root/$pid/cmdline" ]; then
+    cmdline=$(tr '\0' ' ' < "$proc_root/$pid/cmdline" 2>/dev/null) || return 1
+    cmdline=${cmdline%"${cmdline##*[![:space:]]}"}
+    [ -n "$cmdline" ] || return 1
+    printf '%s\n' "$cmdline"
+    return 0
+  fi
+  fm_ps_args "$pid"
+}
+
+# True when live pid $1 descends from ancestor pid $2 through the parent
+# chain, read from /proc/<pid>/stat field 4 (ppid) with the same LAST-')'
+# split as above, or from ps where /proc is absent. The ancestor itself and
+# pid 1 stop the walk: neither is "under" anything.
+fm_proc_descended_from() {  # <pid> <ancestor-pid>
+  local pid=$1 ancestor=$2 proc_root hops=0
+  local IFS=$' \t\n'
+  local stat_line rest
+  local -a stat_fields
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$ancestor" in ''|*[!0-9]*) return 1 ;; esac
+  proc_root=$(fm_proc_root)
+  while [ "$hops" -lt 32 ]; do
+    hops=$((hops + 1))
+    if [ -r "$proc_root/$pid/stat" ]; then
+      stat_line=$(cat "$proc_root/$pid/stat" 2>/dev/null) || return 1
+      case "$stat_line" in *'('*')'*) ;; *) return 1 ;; esac
+      rest=${stat_line##*)}
+      read -r -a stat_fields <<< "$rest"
+      [ "${#stat_fields[@]}" -ge 2 ] || return 1
+      case "${stat_fields[1]}" in ''|*[!0-9]*) return 1 ;; esac
+      pid=${stat_fields[1]}
+    else
+      pid=$(fm_ps_ppid "$pid") || return 1
+    fi
+    case "$pid" in 0|1) return 1 ;; esac
+    [ "$pid" = "$ancestor" ] && return 0
+  done
+  return 1
+}
+
+# True when live pid $1 is the agent a record names - never on the pid alone.
+# With a recorded start identity ($2, read by fm_proc_starttime_for_pid at
+# observe time) the live start identity must equal it: a reused pid restarts
+# its clock, so a different start time proves the recorded process dead.
+# Without one (old records) the live command line must contain $3 AND the pid
+# must descend from $4, the lane endpoint's own root process (the tmux server
+# behind the lane's socket): command plus placement, never the pid alone.
+# A `-` value counts as absent for $2/$3/$4 alike.
+#
+# Returns 0 on a match. Returns 1 on a proven mismatch (the recorded process
+# is readable but different, so the record names a dead process and the
+# caller may fall back to an endpoint-level close). Returns 2 when identity
+# is unprovable - an unreadable table, or nothing to compare but the pid:
+# the process is treated as possibly alive and the caller must act on
+# nothing at all, not even an endpoint close. Every reader fails closed.
+fm_harness_pid_same_agent() {  # <pid> [recorded-start] [expected-cmdline] [lane-root-pid]
+  local pid=$1 want_start=${2:-} want_cmd=${3:-} lane_root=${4:-} live cmd
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$want_start" = - ] && want_start=
+  [ "$want_cmd" = - ] && want_cmd=
+  [ "$lane_root" = - ] && lane_root=
+  if [ -n "$want_start" ]; then
+    live=$(fm_proc_starttime_for_pid "$pid") || return 2
+    [ "$live" = "$want_start" ] || return 1
+    return 0
+  fi
+  [ -n "$want_cmd" ] && [ -n "$lane_root" ] || return 2
+  cmd=$(fm_proc_cmdline_for_pid "$pid") || return 2
+  case "$cmd" in *"$want_cmd"*) ;; *) return 1 ;; esac
+  fm_proc_descended_from "$pid" "$lane_root" || return 1
+}
+
 # --- trusted same-session identity -------------------------------------------
 # Claude Code hands every hook and tool shell CLAUDE_CODE_SESSION_ID (the
 # session's conversation id) and CLAUDE_PID (the pid of the process running the

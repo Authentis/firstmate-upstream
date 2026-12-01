@@ -255,8 +255,9 @@ fm_role_shallow() {
 
 # fm_role_self_repo <project-dir> <code-root> - rc 0 when the task's project
 # shares firstmate's lineage: a shared git common dir (the code root itself or
-# a linked worktree of it), or a project holding a root commit of the code
-# root's history. rc 1 when the project is not a git repository or provably
+# a linked worktree of it), or a project whose HEAD descends from a root commit
+# of the code root's history (an object merely present in the object store,
+# e.g. a fetched ref, is not lineage). rc 1 when the project is not a git repository or provably
 # shares no root. rc 2 when lineage cannot be determined: the code root has no
 # history, or either side is shallow and no root matched. Offline only; lazy
 # fetching of missing objects is disabled.
@@ -269,7 +270,7 @@ fm_role_self_repo() {
   roots=$(git -C "$root" rev-list --max-parents=0 HEAD 2>/dev/null) || roots=
   [ -n "$roots" ] || return 2
   for c in $roots; do
-    GIT_NO_LAZY_FETCH=1 git -C "$proj" cat-file -e "$c^{commit}" 2>/dev/null && return 0
+    GIT_NO_LAZY_FETCH=1 git -C "$proj" merge-base --is-ancestor "$c" HEAD 2>/dev/null && return 0
   done
   if fm_role_shallow "$root" || fm_role_shallow "$proj"; then
     return 2

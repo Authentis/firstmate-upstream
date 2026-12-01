@@ -6,7 +6,7 @@ set -u
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-SNAPSHOT="$ROOT/bin/fm-fleet-snapshot.sh"
+SNAPSHOT="${FM_SNAPSHOT_UNDER_TEST:-$ROOT/bin/fm-fleet-snapshot.sh}"
 VIEW="$ROOT/bin/fm-fleet-view.sh"
 TMP_ROOT=$(fm_test_tmproot fm-fleet-snapshot)
 

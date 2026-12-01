@@ -1082,6 +1082,19 @@ fm_backend_composer_state() {  # <backend> <target> [expected-label] -> empty|pe
   esac
 }
 
+# fm_backend_composer_ansi_capture: the styled visible screen for a saved
+# overlay record. Only tmux and herdr read styling; every other backend saves
+# its plain bounded capture, which is still the evidence a rule needs.
+fm_backend_composer_ansi_capture() {  # <backend> <target> [expected-label]
+  local backend=$1 target=$2
+  fm_backend_source "$backend" || return 1
+  case "$backend" in
+    tmux) fm_tmux_composer_capture "$target" ;;
+    herdr) fm_backend_herdr_visible_capture_ansi "$target" ;;
+    *) fm_backend_capture "$backend" "$target" 40 ${3:+"$3"} ;;
+  esac
+}
+
 # fm_backend_target_exists: cheap, READ-ONLY existence check - does the
 # recorded TARGET endpoint still exist on BACKEND? Never starts a server or
 # session: for herdr this deliberately queries the pane directly instead of

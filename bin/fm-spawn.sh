@@ -2949,6 +2949,42 @@ case "$ARG3" in
   ;;
 esac
 
+# BEGIN claude-writer-refusal
+# Captain order 11-20 (routing.md:41): no Claude for implementation. Every entry above
+# (config default, explicit harness, raw launch command, and --relaunch, which re-reads
+# harness and kind from meta) converges here, so one refusal covers them all.
+# A claude harness may run only a secondmate, or a task whose caller names its role
+# reviewer or credentials in FM_SPAWN_CLAUDE_ROLE. Any other kind fails closed.
+fm_refuse_claude_writer() { # <harness> <kind> <role>
+  local h=${1-}
+  h=$(printf '%s' "${h##*/}" | tr '[:upper:]' '[:lower:]')
+  case "$h" in claude*) ;; *) return 0 ;; esac
+  case "${2-}" in
+  secondmate) return 0 ;;
+  ship | scout)
+    case "${3-}" in
+    reviewer | credentials)
+      # an honored override leaves an audit line BEFORE the launch; a failed append refuses the spawn
+      local lg=${FM_HOME-}/log/claude-role-override.log
+      printf '%s id=%s kind=%s harness=%s role=%s pid=%s ppid=%s parent=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "${ID-?}" "${2-}" "${1-}" "${3-}" "$$" "$PPID" "$(ps -o args= -p "$PPID" 2>/dev/null | cut -c1-160)" >>"$lg" 2>/dev/null || {
+        echo "error: cannot append the claude role-override audit line to $lg; refusing the '${2-}' spawn on claude (fails closed)" >&2
+        return 1
+      }
+      return 0
+      ;;
+    esac
+    echo "error: refusing a '${2-}' task on harness claude: the captain's order bars Claude for implementation (routing.md:41); use muse (or kimi K2.8 high when muse is dry), or set FM_SPAWN_CLAUDE_ROLE=reviewer|credentials for a review or credentials task" >&2
+    return 1
+    ;;
+  *)
+    echo "error: refusing unknown task kind '${2-}' on harness claude (fails closed)" >&2
+    return 1
+    ;;
+  esac
+}
+fm_refuse_claude_writer "$HARNESS" "$KIND" "${FM_SPAWN_CLAUDE_ROLE-}" || exit 1
+# END claude-writer-refusal
+
 # muse, gemini, agy, devin, commandcode, and polytoken are verified as CREWMATE/SCOUT adapters only. A secondmate is
 # a firstmate instance, so it needs a primary supervision protocol.
 # gemini has none: docs/supervision-protocols/ carries no gemini wake protocol

@@ -8,7 +8,7 @@ set -u
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-SNAPSHOT="$ROOT/bin/fm-fleet-snapshot.sh"
+SNAPSHOT="${FM_SNAPSHOT_UNDER_TEST:-$ROOT/bin/fm-fleet-snapshot.sh}"
 TMP_ROOT=$(fm_test_tmproot fm-fleet-snapshot-contribution-input)
 
 command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
@@ -64,3 +64,26 @@ test_contribution_input_propagates_jq_failure() {
 }
 
 test_contribution_input_propagates_jq_failure
+
+# Two snapshots started at once share TMPDIR; each must stage in its own
+# directory and produce complete, identical output.
+test_contribution_input_concurrent_runs() {
+  local home i p1 p2 out1 out2
+  home=$(make_home concurrent)
+  write_backlog "$home"
+  out1=$home/out1.json
+  out2=$home/out2.json
+  for i in 1 2 3 4 5; do
+    FM_HOME="$home" TMPDIR="$TMP_ROOT" "$SNAPSHOT" --contribution-input >"$out1" 2>"$home/err1" &
+    p1=$!
+    FM_HOME="$home" TMPDIR="$TMP_ROOT" "$SNAPSHOT" --contribution-input >"$out2" 2>"$home/err2" &
+    p2=$!
+    wait "$p1" || fail "concurrent run 1 failed on round $i: $(cat "$home/err1")"
+    wait "$p2" || fail "concurrent run 2 failed on round $i: $(cat "$home/err2")"
+    jq -e '(.backlog != null) and (.tasks != null)' "$out1" >/dev/null || fail "run 1 output incomplete on round $i"
+    [ "$(jq -S . "$out1")" = "$(jq -S . "$out2")" ] || fail "concurrent runs disagree on round $i"
+  done
+  pass "two concurrent contribution-input snapshots stage separately and agree"
+}
+
+test_contribution_input_concurrent_runs

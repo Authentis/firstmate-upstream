@@ -651,6 +651,47 @@ inbox_steer_escalate_unavailable() {  # <window> <task> <record>
   wake "$reason"
 }
 
+# Generic fallback for a composer the classifier cannot read: when the first
+# delivery attempt is due, the pane has not changed since the previous poll,
+# and the composer verdict is unknown with no named dialog, something covers
+# the prompt that no recorded rule knows. Typing would answer that overlay, so
+# the doorbell is withheld and the stale wake names it on this first poll
+# rather than after the whole ring budget. The styled screen is saved beside
+# the task's records so the overlay can be taught to the classifier. A named
+# dialog and a busy pane keep their own paths. Returns 0 when it escalated.
+inbox_unclassified_overlay_check() {  # <backend> <window> <task> <record> <tail40>
+  local backend=$1 w=$2 task=$3 rec=$4 tail40=$5 key cstate cap reason
+  [ -f "$rec" ] || return 1
+  key=$(window_key "$w")
+  [ "$(printf '%s' "$tail40" | hash_pane)" = "$(cat "$STATE/.hash-$key" 2>/dev/null || true)" ] || return 1
+  fm_composer_dialog_sink_prepare || return 1
+  # A read that errors proves nothing: only a successful verdict of exactly
+  # unknown withholds the doorbell, so an error leaves the ordinary ring.
+  if ! cstate=$(fm_backend_composer_state "$backend" "$w" "$(window_label "$w")" 2>/dev/null); then
+    fm_composer_dialog_sink_release
+    return 1
+  fi
+  if [ "$cstate" != unknown ] || fm_composer_blocking_dialog_noted >/dev/null; then
+    fm_composer_dialog_sink_release
+    return 1
+  fi
+  fm_composer_dialog_sink_release
+  cap="$STATE/$task.overlay.ansi"
+  if ! { fm_backend_composer_ansi_capture "$backend" "$w" "$(window_label "$w")" > "$cap.tmp" 2>/dev/null \
+         && [ -s "$cap.tmp" ] && mv -f "$cap.tmp" "$cap"; }; then
+    rm -f "$cap.tmp"
+    cap="(capture unavailable)"
+  fi
+  reason="stale: $w (unread firstmate instruction: $rec is unhandled and the composer shows an unclassified overlay on a static pane, so no doorbell was typed; ansi capture saved to $cap; inspect the worker)"
+  fm_wake_append stale "$w" "$reason" || exit 1
+  if ! fm_task_inbox_record_escalated "$STATE" "$task" "$rec"; then
+    echo "error: stale wake was queued for $task but its inbox escalation marker could not be written" >&2
+    exit 1
+  fi
+  wake "$reason"
+  return 0
+}
+
 # Steering-inbox loss detection, one cheap check per recorded window per poll.
 # bin/fm-task-inbox-lib.sh owns delivery, busy-deferral, retry, and escalation policy.
 # Endpoint and busy checks precede delivery so recovery never types into a busy,
@@ -718,6 +759,7 @@ inbox_steer_check() {  # <window> <task>
   fi
   case "$verb" in
     ring)
+      ! inbox_unclassified_overlay_check "$backend" "$w" "$task" "$rec" "$tail40" || return 0
       ring_rc=0
       fm_task_inbox_ring "$backend" "$w" "$rec" "$(window_label "$w")" "$(window_harness "$w")" || ring_rc=$?
       if [ "$ring_rc" -eq 3 ]; then

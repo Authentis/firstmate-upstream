@@ -1017,7 +1017,7 @@ fm_backend_herdr_projection_target_tab_mutation_allowed() {  # <session> <tab-id
 # exactly as before this hardening.
 fm_backend_herdr_projection_close_pane_focus_preserving() {  # <session> <pane-id> [required-agent-state]
   local session=$1 pane_id=$2 required_agent_state=${3:-}
-  local before active_tab info target_pane target_tab target_ws close_status state plan plan_shell_pid plan_move_record workspace_presence
+  local before active_tab info target_pane target_tab target_ws close_status state plan plan_record plan_move_record workspace_presence dc_rc
   local skip_restore=0
   FM_BACKEND_HERDR_PROJECTION_CLOSE_AGENT_STATE=""
   [ -n "$pane_id" ] || return 0
@@ -1044,7 +1044,7 @@ fm_backend_herdr_projection_close_pane_focus_preserving() {  # <session> <pane-i
   fi
   [ "$target_tab" != "$active_tab" ] || skip_restore=1
   plan=plain
-  plan_shell_pid=
+  plan_record=
   plan_move_record=
   if [ -n "$target_ws" ]; then
     plan=$(fm_backend_herdr_emptying_close_plan "$session" "$pane_id" "$target_ws" "$target_tab" "${before%%$'\t'*}" "$target_tab")
@@ -1056,7 +1056,9 @@ fm_backend_herdr_projection_close_pane_focus_preserving() {  # <session> <pane-i
     esac
     case "$plan" in
       death\ *)
-        plan_shell_pid=${plan#death }
+        # The record tail passes through untouched: death_close_pane owns
+        # the one split, so this site cannot drift out of agreement with it.
+        plan_record=${plan#death }
         plan=death
         ;;
       refuse)
@@ -1071,12 +1073,17 @@ fm_backend_herdr_projection_close_pane_focus_preserving() {  # <session> <pane-i
   # checkpoints bound but cannot eliminate the checkpoint-to-mutation race;
   # a durable atomic close remains deferred until Herdr exposes one.
   if [ "$plan" = death ]; then
-    if fm_backend_herdr_death_close_pane "$session" "$pane_id" "$plan_shell_pid" "$target_tab"; then
+    dc_rc=0
+    fm_backend_herdr_death_close_pane "$session" "$pane_id" "$plan_record" "$target_tab" || dc_rc=$?
+    if [ "$dc_rc" -eq 0 ]; then
       if [ -n "${FM_BACKEND_HERDR_PROJECTION_MUTATION_FOCUS:-}" ]; then
         before=$FM_BACKEND_HERDR_PROJECTION_MUTATION_FOCUS
         skip_restore=0
       fi
       close_status=0
+    elif [ "$dc_rc" -eq 2 ]; then
+      echo "warning: herdr presentation cleanup refuses to close pane $pane_id: identity unprovable, treating it as possibly live" >&2
+      close_status=1
     elif fm_backend_herdr_projection_target_tab_mutation_allowed "$session" "$target_tab"; then
       if [ -n "${FM_BACKEND_HERDR_PROJECTION_MUTATION_FOCUS:-}" ]; then
         before=$FM_BACKEND_HERDR_PROJECTION_MUTATION_FOCUS
@@ -1199,7 +1206,7 @@ fm_backend_herdr_workspace_move_capable() {  # <session>
 # to hold one provably lone idle recognized shell.
 fm_backend_herdr_emptying_close_plan() {  # <session> <pane-id> <workspace-id> <tab-id> <focused-workspace-id> [guard-tab-id]
   local session=$1 pane_id=$2 ws_id=$3 tab_id=$4 focused_ws=$5 guard_tab=${6:-}
-  local tabs panes list indices r rest a len capable socket mover response move_status shell_pid before_order
+  local tabs panes list indices r rest a len capable socket mover response move_status shell_pid plan_start plan_start2 plan_ppid plan_argv0 plan_comm before_order
   [ -n "$ws_id" ] && [ -n "$tab_id" ] && [ -n "$focused_ws" ] || { printf 'plain\n'; return 0; }
   tabs=$(fm_backend_herdr_cli "$session" tab list --workspace "$ws_id" 2>/dev/null) || { printf 'plain\n'; return 0; }
   printf '%s' "$tabs" | jq -e --arg tab "$tab_id" '
@@ -1284,8 +1291,45 @@ fm_backend_herdr_emptying_close_plan() {  # <session> <pane-id> <workspace-id> <
       return 0
     fi
   fi
+  # Without the identity readers there is no pid-reuse proof to record, so
+  # the plan refuses outright rather than printing a death the signals below
+  # would have to take on trust. A refused plan aborts the whole close: no
+  # signal is sent and no explicit close is attempted, because the endpoint
+  # may still hold a live agent.
+  if ! declare -F fm_proc_starttime_for_pid >/dev/null 2>&1 \
+    || ! declare -F fm_proc_root >/dev/null 2>&1 \
+    || ! declare -F fm_ps_ppid >/dev/null 2>&1; then
+    printf 'refuse\n'
+    return 0
+  fi
   if shell_pid=$(fm_backend_herdr_pane_idle_shell_pid "$session" "$pane_id"); then
-    printf 'death %s\n' "$shell_pid"
+    # Record the shell's start identity beside its pid (a /proc read, no new
+    # endpoint traffic): the death close refuses its signals unless the live
+    # start identity still equals this one, so a pid the plan outlives is
+    # never signaled after reuse. The identity is read twice in immediate
+    # succession and the plan is emitted only if both agree, so a reuse
+    # between the pane proof and this read restarts the clock and refuses
+    # the plan instead of binding the stranger's start time. An unreadable
+    # or disagreeing read refuses the whole close: the pane is treated as
+    # possibly alive, so nothing is signaled and nothing is closed.
+    plan_start=$(fm_proc_starttime_for_pid "$shell_pid" 2>/dev/null) || plan_start=
+    plan_start2=$(fm_proc_starttime_for_pid "$shell_pid" 2>/dev/null) || plan_start2=
+    if [ -z "$plan_start" ] || [ "$plan_start" != "$plan_start2" ]; then
+      printf 'refuse\n'
+      return 0
+    fi
+    # The placement half of the old-record fallback: the shell's parent pid
+    # (the lane's own process tree anchor) and its argv[0] basename. Both
+    # are space-free or dash out, so the plan record stays simply splittable
+    # and the start identity - the whole tail - may contain spaces.
+    plan_ppid=$(fm_ps_ppid "$shell_pid" 2>/dev/null) || plan_ppid=
+    case "$plan_ppid" in ''|*[!0-9]*) plan_ppid=- ;; esac
+    plan_argv0=
+    IFS= read -r -d '' plan_argv0 < "$(fm_proc_root)/$shell_pid/cmdline" 2>/dev/null || plan_argv0=
+    plan_comm=${plan_argv0##*/}
+    plan_comm=${plan_comm#-}
+    case "$plan_comm" in ''|*[[:space:]]*|*[![:print:]]*) plan_comm=- ;; esac
+    printf 'death %s %s %s %s\n' "$shell_pid" "$plan_ppid" "$plan_comm" "$plan_start"
   else
     printf 'plain\n'
   fi
@@ -1331,22 +1375,60 @@ FMEOF
 # fm_backend_herdr_death_close_pane: end the exact pane's proved lone idle
 # shell so Herdr removes the emptied workspace through its focus-preserving
 # pane-death path, then confirm the pane is gone.
-# Each signal is sent only while the exact pane still owns the recorded pid
-# as its lone idle shell: SIGHUP relies on the proof taken just before, and
-# the SIGKILL escalation re-reads the pane's process information and refuses
-# unless the same pid is still the pane's strict bare idle shell, so an
-# exited or reused pid is never signaled.
-# Returns 0 only when the pane is confirmed gone.
-fm_backend_herdr_death_close_pane() {  # <session> <pane-id> <shell-pid> [guard-tab-id]
-  local session=$1 pane_id=$2 shell_pid=$3 guard_tab=${4:-} ps_bin attempt max_attempts presence resampled_pid
+# <plan-record> is the plan's "<pid> <ppid|-> <comm|-> <start>" tail: the pid
+# the pane proof named, the shell's parent pid then (the lane's own
+# process-tree anchor), its argv[0] basename, and its start identity (the
+# whole tail, which may contain spaces). Each signal is sent only while the
+# live process still equals the recorded one: command plus lane placement
+# when the record carries no start identity, start-identity comparison
+# otherwise - never the pid alone. Returns 0 when the pane is confirmed
+# gone, 1 when the recorded process is proven dead (the caller may fall back
+# to the endpoint-level explicit close), and 2 when identity is unprovable:
+# the pane is treated as possibly alive and the caller must attempt no
+# close at all. Signalling a stranger is worse than leaving a pane for the
+# next pass.
+fm_backend_herdr_death_close_pane() {  # <session> <pane-id> <plan-record> [guard-tab-id]
+  local session=$1 pane_id=$2 record=${3:-} guard_tab=${4:-} ps_bin attempt max_attempts presence resampled_pid
+  local rec shell_pid plan_ppid plan_comm plan_start gate_rc
   ps_bin=${FM_HERDR_PS_BIN:-ps}
-  case "$shell_pid" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
+  # The record is split here, in this one place: no caller parses it. A
+  # record that cannot be split names no process, so the pane is treated as
+  # possibly alive and the whole close aborts.
+  rec=$record
+  shell_pid=${rec%% *}; [ "$shell_pid" != "$rec" ] || { echo "warning: herdr death close refuses a malformed plan record; leaving the pane in place" >&2; return 2; }; rec=${rec#* }
+  plan_ppid=${rec%% *}; [ "$plan_ppid" != "$rec" ] || { echo "warning: herdr death close refuses a malformed plan record; leaving the pane in place" >&2; return 2; }; rec=${rec#* }
+  plan_comm=${rec%% *}; [ "$plan_comm" != "$rec" ] || { echo "warning: herdr death close refuses a malformed plan record; leaving the pane in place" >&2; return 2; }; plan_start=${rec#* }
+  case "$shell_pid" in ''|*[!0-9]*) echo "warning: herdr death close refuses a malformed plan record; leaving the pane in place" >&2; return 2 ;; esac
+  case "$plan_ppid" in -) ;; *[!0-9]*) echo "warning: herdr death close refuses a malformed plan record; leaving the pane in place" >&2; return 2 ;; esac
+  [ -n "$plan_start" ] || { echo "warning: herdr death close refuses a malformed plan record; leaving the pane in place" >&2; return 2; }
+  declare -F fm_harness_pid_same_agent >/dev/null 2>&1 \
+    || { echo "warning: herdr death close has no identity comparator; leaving the pane in place" >&2; return 2; }
   command -v "$ps_bin" >/dev/null 2>&1 || return 1
   max_attempts=${FM_BACKEND_HERDR_DEATH_CLOSE_POLLS:-40}
   fm_backend_herdr_pid_is_bare_shell "$ps_bin" "$shell_pid" || return 1
   [ -z "$guard_tab" ] || fm_backend_herdr_projection_target_tab_mutation_allowed "$session" "$guard_tab" || return 1
+  # The HUP re-proves pane ownership exactly like the KILL escalation below:
+  # a fresh strict pane sample must still name the SAME shell pid, so a pid
+  # recycled between the plan's pane-idle proof and this signal (both start
+  # reads would then agree on the stranger) is never signaled.
+  resampled_pid=$(fm_backend_herdr_pane_idle_shell_sample "$session" "$pane_id") || return 1
+  [ "$resampled_pid" = "$shell_pid" ] || return 1
+  fm_backend_herdr_pid_is_bare_shell "$ps_bin" "$shell_pid" || return 1
+  # The plan proved this pid as the pane's lone idle shell, but the
+  # plan-to-signal gap (workspace moves run between them) can outlive the
+  # shell: this pid may now belong to an unrelated process, so the HUP is
+  # refused unless the live process still equals the recorded one.
+  # fm_harness_pid_same_agent owns the comparison and reports 0 match,
+  # 1 proven mismatch (the recorded process is dead; the caller may fall
+  # back to the endpoint-level explicit close), 2 unprovable (the pane is
+  # possibly alive; the caller must attempt no close at all).
+  gate_rc=0
+  fm_harness_pid_same_agent "$shell_pid" "$plan_start" "$plan_comm" "$plan_ppid" || gate_rc=$?
+  case "$gate_rc" in
+    0) ;;
+    2) echo "warning: herdr death close cannot prove pid $shell_pid is still the recorded shell; treating the pane as possibly alive, no signal sent" >&2; return 2 ;;
+    *) return 1 ;;
+  esac
   kill -HUP "$shell_pid" 2>/dev/null || true
   attempt=0
   while [ "$attempt" -lt "$max_attempts" ]; do
@@ -1355,12 +1437,23 @@ fm_backend_herdr_death_close_pane() {  # <session> <pane-id> <shell-pid> [guard-
     sleep 0.05
     attempt=$((attempt + 1))
   done
-  # SIGKILL escalation revalidates exact pane ownership, not just the pid: a
-  # fresh strict pane sample must still name the SAME shell pid, so a pid
-  # that exited and was reused by an unrelated process is never signaled.
+  # SIGKILL escalation revalidates the exact process, not just the pid: a
+  # fresh strict pane sample must still name the SAME shell pid, and the
+  # plan-record gate above is re-applied - so a pid that exited and was
+  # reused by an unrelated process is never signaled. An identity that can
+  # no longer be proven fails closed here (return 2: no signal, no explicit
+  # close either); signalling a stranger is worse than leaving a pane for
+  # the next pass.
   resampled_pid=$(fm_backend_herdr_pane_idle_shell_sample "$session" "$pane_id") || return 1
   [ "$resampled_pid" = "$shell_pid" ] || return 1
   fm_backend_herdr_pid_is_bare_shell "$ps_bin" "$shell_pid" || return 1
+  gate_rc=0
+  fm_harness_pid_same_agent "$shell_pid" "$plan_start" "$plan_comm" "$plan_ppid" || gate_rc=$?
+  case "$gate_rc" in
+    0) ;;
+    2) echo "warning: herdr death close cannot prove pid $shell_pid is still the recorded shell; treating the pane as possibly alive, no signal sent" >&2; return 2 ;;
+    *) return 1 ;;
+  esac
   [ -z "$guard_tab" ] || fm_backend_herdr_projection_target_tab_mutation_allowed "$session" "$guard_tab" || return 1
   kill -KILL "$shell_pid" 2>/dev/null || true
   attempt=0
@@ -3646,7 +3739,7 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
 # back to the plain close, matching the pre-hardening contract.
 fm_backend_herdr_kill_serialized() {  # <session> <pane>
   local session=$1 pane=$2
-  local before active_tab info target_pane target_tab target_ws plan shell_pid plan_move_record close_failed workspace_presence
+  local before active_tab info target_pane target_tab target_ws plan plan_record plan_move_record close_failed workspace_presence dc_rc
   before=$(fm_backend_herdr_projection_focus_snapshot "$session") || before=
   if [ -n "$before" ]; then
     active_tab=${before#*$'\t'}
@@ -3656,6 +3749,7 @@ fm_backend_herdr_kill_serialized() {  # <session> <pane>
     target_ws=$(printf '%s' "$info" | jq -r '.result.pane.workspace_id // empty' 2>/dev/null)
     if [ "$target_pane" = "$pane" ] && [ -n "$target_tab" ] && [ "$target_tab" != "$active_tab" ]; then
       plan=$(fm_backend_herdr_emptying_close_plan "$session" "$pane" "$target_ws" "$target_tab" "${before%%$'\t'*}")
+      plan_record=
       plan_move_record=
       case "$plan" in
         moved$'\t'*)
@@ -3666,11 +3760,21 @@ fm_backend_herdr_kill_serialized() {  # <session> <pane>
       close_failed=0
       case "$plan" in
         death\ *)
-          shell_pid=${plan#death }
-          if ! fm_backend_herdr_death_close_pane "$session" "$pane" "$shell_pid" \
-            && ! fm_backend_herdr_explicit_close_pane_confirmed "$session" "$pane"; then
+          # Untouched pass-through: death_close_pane owns the one split.
+          plan_record=${plan#death }
+          dc_rc=0
+          fm_backend_herdr_death_close_pane "$session" "$pane" "$plan_record" || dc_rc=$?
+          if [ "$dc_rc" -eq 0 ]; then
+            :
+          elif [ "$dc_rc" -eq 2 ]; then
+            echo "warning: herdr task kill refuses to close pane $pane: identity unprovable, treating it as possibly live" >&2
+            close_failed=1
+          elif ! fm_backend_herdr_explicit_close_pane_confirmed "$session" "$pane"; then
             close_failed=1
           fi
+          ;;
+        refuse)
+          close_failed=1
           ;;
         *)
           fm_backend_herdr_explicit_close_pane_confirmed "$session" "$pane" || close_failed=1

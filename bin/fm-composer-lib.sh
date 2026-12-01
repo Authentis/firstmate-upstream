@@ -2504,10 +2504,13 @@ fm_composer_send_refusal() {  # <screen> <composer-state> [harness]
   return 0
 }
 
-# _fm_composer_muse_tips: prints muse's idle tip placeholders (exact text, as
-# extracted from muse 1.4.14's binary strings), US (0x1f) separated, for
-# FM_COMPOSER_GHOST_TEXT. The set is closed on purpose: a tip muse adds later
-# reads pending until it is listed here.
+# _fm_composer_muse_tips: the ONE list of muse's hint-only idle placeholders
+# (exact text, as extracted from muse 1.4.14's binary strings, unchanged in
+# 1.4.23), US (0x1f) separated, for FM_COMPOSER_GHOST_TEXT. The set is closed on
+# purpose: a tip muse adds later reads pending until it is listed here, and
+# tests/fm-composer-lib.test.sh pins this list hint by hint. A tip that names a
+# key is drawn with the live binding's label (`ctrl+alt(option)+b`,
+# `alt(option)+v`), so each such rendering is listed beside its source text.
 _fm_composer_muse_tips() {
   local tip out='' sep=$'\037'
   for tip in \
@@ -2515,6 +2518,7 @@ _fm_composer_muse_tips() {
     'Start a message with ! to run a shell command yourself' \
     'Paste an image with Ctrl+V — file paths and URLs work too' \
     'Press Alt+V to dictate instead of typing' \
+    'Press alt(option)+v to dictate instead of typing' \
     'Tab queues or steers while a run is active' \
     'Press ? on an empty composer to see keyboard shortcuts' \
     'Press Ctrl+O to expand collapsed tool output' \

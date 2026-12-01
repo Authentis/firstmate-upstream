@@ -715,9 +715,33 @@ test_secondmate_spawn_refuses_consent_flag() {
   pass "fm-spawn.sh: --upstream-consent is refused on secondmate charters"
 }
 
+# --- lineage means ancestry, not object presence ----------------------------
+
+test_self_repo_lineage_is_ancestry() {
+  local unrel real shal rc
+  unrel="$TMP_ROOT/lineage-unrel"
+  git init -q "$unrel"
+  git_commit "$unrel" "unrelated"
+  git -C "$unrel" fetch -q "$ROOT" HEAD:refs/heads/fetched-firstmate
+  rc=0; fm_role_self_repo "$unrel" "$ROOT" || rc=$?
+  expect_code 1 "$rc" "a repo that merely fetched firstmate's objects is not firstmate lineage"
+  real="$TMP_ROOT/lineage-real"
+  git clone -q "$ROOT" "$real"
+  rc=0; fm_role_self_repo "$real" "$ROOT" || rc=$?
+  expect_code 0 "$rc" "a real clone descending from firstmate's root is lineage"
+  shal="$TMP_ROOT/lineage-shallow"
+  git clone -q --depth 1 "file://$ROOT" "$shal"
+  if [ "$(git -C "$ROOT" rev-list --count HEAD)" -gt 1 ]; then
+    rc=0; fm_role_self_repo "$shal" "$ROOT" || rc=$?
+    expect_code 2 "$rc" "a shallow clone without a matched root is undeterminable"
+  fi
+  pass "fm_role_self_repo: lineage is root-commit ancestry of HEAD"
+}
+
 # --- run --------------------------------------------------------------------
 
 test_report_default_and_local_grants
+test_self_repo_lineage_is_ancestry
 test_report_fails_closed_on_unsafe_input
 test_check_user_home_refused_on_self_repo
 test_check_foreign_project_passes_through
