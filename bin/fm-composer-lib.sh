@@ -3,7 +3,7 @@
 # every shape a verified harness draws, every glyph, every container proof, and
 # the empty|pending|pending-unproven|unknown verdict, shared by every
 # session-provider adapter (tmux via bin/fm-tmux-lib.sh, and
-# bin/backends/{herdr,orca,cmux,zellij}.sh) and by fm-spawn.sh's kimi
+# bin/backends/{herdr,orca,cmux,zellij,tern}.sh) and by fm-spawn.sh's kimi
 # launch-readiness check.
 #
 # WHY THIS EXISTS (tasks fm-composer-shellglyph-safety and
@@ -23,7 +23,7 @@
 # judged; they never change what the shapes ARE:
 #   styled=1    the capture preserves ANSI styling, so ghost/placeholder text
 #               is detectable and can be stripped (tmux -e, herdr --format
-#               ansi, zellij dump-screen --ansi). With styled=0 (cmux, orca)
+#               ansi, zellij dump-screen --ansi). With styled=0 (cmux, orca, tern)
 #               ghost text is unreadable, so a bare glyph row or left-bar row
 #               carrying trailing non-idle text degrades to `unknown` rather
 #               than `pending`: the text may be the harness's own idle
@@ -35,6 +35,17 @@
 #               the tmux pi foreground-process probe). Identity is what makes
 #               Pi's blank separated composer provable; with identity=0 that
 #               shape stays `unknown`.
+#   cortex=1    the caller proved the pane's foreground process is Cortex Code
+#               (tmux exact process name, herdr native agent probe). Opt-in:
+#               only then is a TITLED rounded top rule tolerated as a
+#               composer; without it a titled box stays ambiguous.
+#   cortex=ask  the caller can probe identity lazily (it declares identity=1)
+#               and has no foreground-process proof of its own: the verdict
+#               is `need-identity` when the bottom-most composer shape is a
+#               titled rounded box with an agent prompt glyph, the only
+#               shape Cortex's identity could change. A probe answering
+#               `cortex` then proves it, as cortex=1 does. Other callers
+#               never see this sentinel for a titled box.
 #   rows=<n>    the capture's bounded row count (informational).
 #
 # THE STRICT BLANK-ROW RULE (captain decision blank-row-injection-posture,
@@ -54,7 +65,8 @@
 #                older claude). The bottom border may carry a TITLE (grok
 #                writes its model name there). A title embedded in the family's
 #                rule is tolerated at the aligned width, including Grok 1.0.44's
-#                rounded typed model/effort title with ` · always-approve`; Grok 1.0.5's
+#                rounded typed model/effort title with ` · always-approve`
+#                (Grok 1.0.77's `<version> Fast` model name too); Grok 1.0.5's
 #                typed title also permits its proven three-column overhang.
 #   bare       - an agent prompt glyph row with no border at all (claude `❯`,
 #                codex `›`, muse `⟩`, cursor `→`). The agent glyph is itself the container
@@ -104,7 +116,9 @@
 # (_fm_composer_row_is_composer_furniture): one unclaimed activity row
 # (`Working on request...`) makes the whole run activity and the envelope above
 # it stale, and a row leading with the SAME glyph the envelope was proven by
-# (`❯ my typed draft`) is a live composer that keeps winning. Where a shape
+# (`❯ my typed draft`) is a live composer that keeps winning. The one exception
+# is the selected row of Claude 2.1.291's slash-command popup, which carries
+# that glyph too (_fm_composer_bare_is_popup_selection). Where a shape
 # cannot demonstrate which it is, the refusal is the answer. The zone is
 # bounded further by a blank row, and an envelope that closed over no glyph row
 # (codex's `permissions: YOLO mode` startup banner) proves nothing and demotes
@@ -236,6 +250,17 @@ fm_composer_normalize_trim_var() {  # <varname>
   printf -v "$__fmnt_name" '%s' "$__fmnt_text"
 }
 
+# fm_composer_kiro_scope: 0 when the caller has named the pane's harness as kiro
+# through FM_COMPOSER_HARNESS, the one input that turns on the kiro-only composer
+# rules (the near-gray ghost ceiling in fm_composer_strip_ghost and the hinted
+# idle row, FM_COMPOSER_HINTED_IDLE_RE_DEFAULT). A caller that knows its target's
+# recorded harness sets it for its reads (bin/fm-send.sh, bin/fm-control.sh, the
+# watcher's and process-event re-rings); an unset or other value leaves every
+# read exactly as it was before kiro existed.
+fm_composer_kiro_scope() {
+  [ "${FM_COMPOSER_HARNESS:-}" = kiro ]
+}
+
 # fm_composer_strip_ghost: the ONE fleet-wide ANSI-aware extractor of "real typed
 # content" from a captured, styled composer row. Reads the styled line on stdin
 # (from `tmux capture-pane -e`, `herdr pane read --format ansi`, or
@@ -252,9 +277,9 @@ fm_composer_normalize_trim_var() {  # <varname>
 #     fleet reality, where real typed input is bright and only de-emphasised UI
 #     is dark; the SGR-2 signal above stays theme-independent. A 256-colour
 #     foreground (38;5;n) is NOT luminance-tested - it is palette-dependent and
-#     no fleet harness uses it for ghost text, so it is kept (real text wins:
-#     under-stripping merely defers, which the max-defer alarm surfaces, while
-#     over-stripping would inject over real input).
+#     no fleet harness except kiro (below) uses it for ghost text, so it is kept
+#     (real text wins: under-stripping merely defers, which the max-defer alarm
+#     surfaces, while over-stripping would inject over real input).
 # Raising FM_COMPOSER_GHOST_LUMA_MAX is not free: muse draws its `⟩` prompt glyph
 # in truecolor 38;2;90;160;255, luminance ~149.9 (verified, muse 0.1.0-R708.1),
 # the tightest margin over the 128 default in the fleet. Above ~150 that glyph is
@@ -277,12 +302,45 @@ fm_composer_normalize_trim_var() {  # <varname>
 # run is dropped only when its whole text equals one of those tips, compared
 # case-insensitively with whitespace trimmed and collapsed, so other
 # palette-242 text stays pending.
+#
+# KIRO ONLY: when the caller names the pane's harness as kiro
+# (FM_COMPOSER_HARNESS=kiro, see fm_composer_kiro_scope), a NEAR-ACHROMATIC run
+# gets a higher ceiling, because kiro draws its idle placeholder in a grey above
+# the 128 default. Every other harness, and a read with no harness named, keeps
+# exactly the rules above: the wider ceiling read Claude's grey slash-command
+# input (38;2;112;112;112, which the herdr payload proof reads with
+# FM_COMPOSER_GHOST_LUMA_MAX=0) as a placeholder, so it is not a fleet default.
+#   FM_COMPOSER_GHOST_GRAY_LUMA_MAX (default 180) applies when
+#   FM_COMPOSER_GHOST_GRAY_SPREAD_MAX (default 12) covers the run's channel
+#   spread (max channel minus min channel); every other run keeps the 128 default.
+# The gray ceiling only ever RAISES the applicable ceiling. A near-gray run takes
+# the higher of the two, so an operator who raises FM_COMPOSER_GHOST_LUMA_MAX
+# above 180 still gets that wider strip on gray text as the knob documents.
+#   kiro ghost      38;2;158;158;158  luminance 158.0  spread   0  -> stripped
+#   grey real text  38;2;206;207;210  luminance 207.0  spread   4  -> kept
+#   muse real glyph 38;2;90;160;255   luminance 149.9  spread 165  -> kept
+# The same scope also luminance-tests a 256-colour foreground, because kiro
+# draws the same grey in whichever encoding the terminal advertises:
+# 38;2;158;158;158 on a truecolor pane and 38;5;247 - the identical grey, xterm
+# level 158 - on a pane with no COLORTERM. Only the 232-255 greyscale ramp
+# (level 8 + (n-232)*10) is tested, because it is the one index range whose RGB
+# is fixed by definition rather than by a terminal theme. The 6x6x6 cube's
+# r==g==b diagonal is arithmetically grey too and stays untested: kiro has not
+# been measured drawing ghost text there, and widening the predicate is how the
+# palette-dependence problem the 38;5 carve-out exists for gets in. A chromatic
+# index is kept untested rather than converted, and indices 0-15 stay untested
+# because every terminal theme remaps them. The base 30-37 / 90-97 foregrounds
+# still just end a dark run.
 # The dim/faint and dark-foreground states are tracked together as "de-emphasis";
 # codes are processed left to right within a sequence, so "ESC[0;2m" reads as dim.
 # LC_ALL=C makes awk walk bytes, so multibyte glyphs (e.g. ❯) and de-emphasised
 # runs alike pass through or drop intact without locale-dependent classes.
 fm_composer_strip_ghost() {
-  LC_ALL=C awk -v lumamax="${FM_COMPOSER_GHOST_LUMA_MAX:-128}" \
+  local grayscope=0
+  fm_composer_kiro_scope && grayscope=1
+  LC_ALL=C awk -v lumamax="${FM_COMPOSER_GHOST_LUMA_MAX:-128}" -v grayscope="$grayscope" \
+    -v graylumamax="${FM_COMPOSER_GHOST_GRAY_LUMA_MAX:-180}" \
+    -v grayspreadmax="${FM_COMPOSER_GHOST_GRAY_SPREAD_MAX:-12}" \
     -v ghostpal="${FM_COMPOSER_GHOST_PALETTE:-}" \
     -v ghosttext="${FM_COMPOSER_GHOST_TEXT:-}" '
     function sgr_code(v, b) {
@@ -301,22 +359,64 @@ fm_composer_strip_ghost() {
       if (code == "2") return p + 4
       return p + 1
     }
+    # ceiling_for: the luminance ceiling that applies to one truecolor run.
+    # Outside the kiro scope (grayscope 0) that is always lumamax. Inside it, a
+    # NEAR-ACHROMATIC run (max channel minus min channel within grayspreadmax)
+    # takes the HIGHER of graylumamax and lumamax, so the gray ceiling only ever
+    # raises the applicable ceiling and never reduces an operator-set one.
+    # Anything more saturated keeps lumamax.
+    function ceiling_for(r, g, b,   hi, lo) {
+      if (!grayscope) return lumamax
+      hi = r; if (g > hi) hi = g; if (b > hi) hi = b
+      lo = r; if (g < lo) lo = g; if (b < lo) lo = b
+      if ((hi - lo) > grayspreadmax) return lumamax
+      return (graylumamax > lumamax) ? graylumamax : lumamax
+    }
+    # palette_gray_level: the channel level of a 256-colour index in the 232-255
+    # greyscale ramp, and -1 for EVERY other index and for every index outside
+    # the kiro scope. A ramp entry has r == g == b, so its level IS its luminance.
+    #
+    # The ramp alone is deliberate, not an oversight. It is the only index range
+    # whose RGB is fixed by definition rather than by a theme, so it needs no
+    # palette guessing. The 6x6x6 cube diagonal is arithmetically grey too, but
+    # it is NOT tested here: nothing has measured a harness drawing ghost text
+    # there, and widening this predicate is how the palette-dependence problem
+    # the 38;5 carve-out warns about gets in. The test asserting an index outside
+    # 232-255 is untouched exists to hold that line.
+    function palette_gray_level(n) {
+      if (!grayscope) return -1
+      if (n >= 232 && n <= 255) return 8 + (n - 232) * 10
+      return -1
+    }
+    function gray_is_dark(lv) {
+      return (lv >= 0 && lv < ceiling_for(lv, lv, lv)) ? 1 : 0
+    }
     # fg38_is_dark: 1 when the SGR 38 foreground starting at param p is a
-    # TRUECOLOR (38;2 / 38:2) whose luminance is below lumamax; 0 otherwise
-    # (a 38;5 palette colour, a bright truecolor, or a malformed run).
-    function fg38_is_dark(a, p, k, lumamax,   spec, nf, f, r, g, b) {
+    # TRUECOLOR (38;2 / 38:2), or in the kiro scope a PALETTE GREY (38;5 / 38:5),
+    # whose luminance is below the ceiling that applies to it; 0 otherwise (any
+    # other palette index, a bright colour, or a malformed run).
+    function fg38_is_dark(a, p, k,   spec, nf, f, r, g, b) {
       spec = a[p]
       if (index(spec, ":") > 0) {           # colon form: whole colour in a[p]
         nf = split(spec, f, ":")
-        if (f[2] == "5") return (ghostpal != "" && ghosttext != "" && f[3] == ghostpal) ? 2 : 0
+        if (f[2] == "5") {
+          if (nf < 3) return 0
+          if (ghostpal != "" && ghosttext != "" && f[3] == ghostpal) return 2
+          return gray_is_dark(palette_gray_level(f[nf] + 0))
+        }
         if (f[2] != "2" || nf < 5) return 0
         r = f[nf - 2] + 0; g = f[nf - 1] + 0; b = f[nf] + 0
-        return ((299*r + 587*g + 114*b) / 1000 < lumamax) ? 1 : 0
+        return ((299*r + 587*g + 114*b) / 1000 < ceiling_for(r, g, b)) ? 1 : 0
       }
-      if (p + 2 <= k && a[p + 1] == "5") return (ghostpal != "" && ghosttext != "" && a[p + 2] == ghostpal) ? 2 : 0
-      if (p + 1 > k || a[p + 1] != "2" || p + 4 > k) return 0
+      if (p + 1 > k) return 0
+      if (a[p + 1] == "5") {
+        if (p + 2 > k) return 0
+        if (ghostpal != "" && ghosttext != "" && a[p + 2] == ghostpal) return 2
+        return gray_is_dark(palette_gray_level(a[p + 2] + 0))
+      }
+      if (a[p + 1] != "2" || p + 4 > k) return 0
       r = a[p + 2] + 0; g = a[p + 3] + 0; b = a[p + 4] + 0
-      return ((299*r + 587*g + 114*b) / 1000 < lumamax) ? 1 : 0
+      return ((299*r + 587*g + 114*b) / 1000 < ceiling_for(r, g, b)) ? 1 : 0
     }
     # tip_key: the comparison form of a tip - ASCII case folded, whitespace runs
     # (spaces and NBSP) collapsed to one space, and the ends trimmed.
@@ -356,7 +456,7 @@ fm_composer_strip_ghost() {
               for (p = 1; p <= k; p++) {
                 v = a[p]; code = sgr_code(v)
                 if (code == "38") {
-                  darkfg = fg38_is_dark(a, p, k, lumamax)
+                  darkfg = fg38_is_dark(a, p, k)
                   p = skip_color_payload(a, p, k)
                 } else if (code == "48" || code == "58") {
                   p = skip_color_payload(a, p, k)
@@ -389,7 +489,7 @@ fm_composer_strip_ghost() {
 # single backend adapter, because every backend needs them for the SAME job:
 # proving a submitted Enter actually landed. Keeping them in bin/fm-tmux-lib.sh
 # made cursor's signature reachable only from tmux, even though herdr, zellij,
-# cmux, and orca run the same harnesses and face the same acknowledgement
+# cmux, orca, and tern run the same harnesses and face the same acknowledgement
 # problem.
 #
 # This is a DELIVERY guard, deliberately NOT a worker-state source. The semantic
@@ -399,8 +499,10 @@ fm_composer_strip_ghost() {
 # asking what a worker is doing, and the two must not be conflated.
 # Delivery-only rendered busy footers per harness. claude/codex: "esc to
 # interrupt"; opencode: "esc interrupt"; pi: "Working..."; omp: "Working…"; grok: "Ctrl+c:cancel"; agy: "esc to cancel";
-# devin: "esc twice to interrupt" and its "❭ Guide Devin while it works" working composer.
+# devin: "esc twice to interrupt" and its "❭ Guide Devin while it works" working composer;
+# cortex: "(esc to interrupt)" on its spinner row and "Type to queue message..." in its working composer;
 # commandcode: "esc to interrupt" beside a bullet-framed elapsed cell.
+# kiro: "Kiro is working".
 # Claude's current spinner has a rotating glyph and word, but every active-turn
 # line has an ellipsis followed by a parenthesized elapsed duration. Keep this
 # signature separate from the shared default because that shape is not generic
@@ -424,12 +526,22 @@ fm_composer_strip_ghost() {
 # agy's `esc to cancel` is part of the union for the same reason: an explicit
 # tmux agy endpoint reaches the submit core with no recorded harness, and its
 # bare `>` composer verdict is `unknown`, so the busy footer is the only
-# turn-started acknowledgement that path can read.
-FM_DELIVERY_BUSY_REGEX_DEFAULT='esc (to )?interrupt|Working(\.\.\.|…)|Ctrl\+c:cancel|ctrl\+c to stop|esc[[:space:]]+to[[:space:]]+cancel|esc twice to interrupt|^[[:space:]]*❭ Guide Devin while it works$'
+# turn-started acknowledgement that path can read. kiro's `Kiro is working` is
+# in the union for two reasons of its own: the footer renders ON the composer
+# row, so a mid-turn composer read is `pending` and only a busy read lets
+# fm_composer_queued_enter_verdict convert that to `empty`; and the submit core
+# takes its pre-typing baseline with no harness, so without the literal an
+# already-busy kiro pane reads `idle` and wrongly arms the idle-to-busy
+# confirmation.
+FM_DELIVERY_BUSY_REGEX_DEFAULT='esc (to )?interrupt|Working(\.\.\.|…)|Ctrl\+c:cancel|ctrl\+c to stop|esc[[:space:]]+to[[:space:]]+cancel|esc twice to interrupt|^[[:space:]]*❭ Guide Devin while it works$|^[[:space:]]*›[[:space:]]+Kiro is working'
 FM_DELIVERY_CLAUDE_BUSY_REGEX_DEFAULT='esc to interrupt|…[[:space:]]+\([0-9]+[smh]'
 # Devin 3000.11.1: the working composer and interrupt hint are independent
 # delivery signals. Neither is used as semantic worker-state evidence.
 FM_DELIVERY_DEVIN_BUSY_REGEX_DEFAULT='esc twice to interrupt|^[[:space:]]*❭ Guide Devin while it works$'
+# Cortex Code 1.1.104: the spinner row ends `(esc to interrupt)` and the working
+# composer reads `Type to queue message...`, with a `Type to queue next message`
+# footer. Independent delivery signals, never semantic worker-state evidence.
+FM_DELIVERY_CORTEX_BUSY_REGEX_DEFAULT='\(esc to interrupt\)|Type to queue message\.\.\.|Type to queue next message'
 # Command Code 1.74.1 renders one status row while a turn runs, for example
 # ` ○ Contemplificating…  esc to interrupt • 2s • ↓ 41`: the `esc to interrupt`
 # token and the bullet-framed elapsed cell are independent delivery signals, and
@@ -484,6 +596,18 @@ FM_DELIVERY_AGY_BUSY_REGEX_DEFAULT='esc[[:space:]]+to[[:space:]]+cancel'
 # It is deliberately not part of the harness-less union above, so a pane with
 # no recorded harness never reads it as busy.
 FM_DELIVERY_POLYTOKEN_BUSY_REGEX_DEFAULT='^[[:space:]]*Running for [0-9]+([.][0-9]+)?s'
+# kiro (Kiro CLI) renders its composer footer as `› Kiro is working · Type to
+# steer · Ctrl+S to queue` while a turn runs, and an idle footer of
+# `Trust All Tools active ... /quit to exit` or the `ask a question or describe
+# a task` placeholder otherwise (verified live, kiro-cli 2.21.4). The
+# harness-named `Kiro is working` literal is matched rather than the bare
+# `esc to cancel` token kiro also renders in its tool-call region and shares with
+# agy, so echoed worker output cannot fake an acknowledgement. Delivery guard
+# only; recorded worker state comes from the kiro-hook record in
+# bin/fm-busy-lib.sh, which never consults this footer. The match is anchored to
+# the footer row (`›` glyph first), so prose that merely names the phrase, such
+# as a grep of these docs in another harness's pane, is never read as busy.
+FM_DELIVERY_KIRO_BUSY_REGEX_DEFAULT='^[[:space:]]*›[[:space:]]+Kiro is working'
 FM_DELIVERY_KIMI_BUSY_REGEX_DEFAULT='^[[:space:]]*(🌑|🌒|🌓|🌔|🌕|🌖|🌗|🌘)[[:space:]]+·[[:space:]]+'
 
 fm_busy_lines_match() {  # [harness]
@@ -495,6 +619,8 @@ fm_busy_lines_match() {  # [harness]
     case "$harness" in
       claude) regex=$FM_DELIVERY_CLAUDE_BUSY_REGEX_DEFAULT ;;
       devin) regex=$FM_DELIVERY_DEVIN_BUSY_REGEX_DEFAULT ;;
+      cortex) regex=$FM_DELIVERY_CORTEX_BUSY_REGEX_DEFAULT ;;
+      hermes) regex='^[[:space:]]*─.*·[[:space:]]*[0-9]+([.][0-9]+)?s[[:space:]]*│|^[[:space:]]*([a-z0-9][a-z0-9_-]*[[:space:]]+)?❯[[:space:]]+Ctrl[+]C to interrupt…' ;;
       commandcode) regex=$FM_DELIVERY_COMMANDCODE_BUSY_REGEX_DEFAULT ;;
       codex) regex=$FM_DELIVERY_CODEX_BUSY_REGEX_DEFAULT ;;
       opencode) regex=$FM_DELIVERY_OPENCODE_BUSY_REGEX_DEFAULT ;;
@@ -503,6 +629,7 @@ fm_busy_lines_match() {  # [harness]
       grok) regex=$FM_DELIVERY_GROK_BUSY_REGEX_DEFAULT ;;
       agy) regex=$FM_DELIVERY_AGY_BUSY_REGEX_DEFAULT ;;
       polytoken) regex=$FM_DELIVERY_POLYTOKEN_BUSY_REGEX_DEFAULT ;;
+      kiro) regex=$FM_DELIVERY_KIRO_BUSY_REGEX_DEFAULT ;;
       kimi) regex=$FM_DELIVERY_KIMI_BUSY_REGEX_DEFAULT ;;
       cursor) regex=$FM_DELIVERY_CURSOR_BUSY_REGEX_DEFAULT ;;
       '') regex=$FM_DELIVERY_BUSY_REGEX_DEFAULT ;;
@@ -534,6 +661,10 @@ FM_COMPOSER_MENU_AGENT=none
 # Set when a menu-shaped block stood under a rule-bounded composer and the only
 # thing missing was the identity, so the classifier can ask for it.
 FM_COMPOSER_MENU_NEEDS_IDENTITY=0
+# The identity capability the current read was told its backend has (see
+# _fm_composer_menu_agent_set); the demotion consults it so an unidentified
+# pane on a capable backend stays askable instead of exempting.
+FM_COMPOSER_MENU_CAN_ASK=0
 FM_COMPOSER_SHELL_PROMPT_GLYPHS=$(printf '%s\n' '>' '$' '%' '#')
 
 # The ONE fleet-wide idle-placeholder set: composer text a harness renders in
@@ -547,13 +678,28 @@ FM_COMPOSER_SHELL_PROMPT_GLYPHS=$(printf '%s\n' '>' '$' '%' '#')
 # Devin renders the anchored `Ask Devin to build features,
 # fix bugs, or work on your code` as dim text after its `❭` glyph (verified
 # live, devin 3000.11.1). Command Code renders the anchored `Ask your
-# question...` after its `❯` glyph, idle and mid-turn alike, in a muted
-# truecolor grey that sits ABOVE the ghost luminance ceiling, so ghost stripping
-# keeps it; _fm_composer_row_is_cursor_placeholder below owns the styling proof
-# that tells it from typed text (verified live, commandcode 1.73.4 and 1.74.0).
-# FM_COMPOSER_IDLE_RE overrides for an unverified harness;
+# question...` after its `❯` glyph, idle and mid-turn alike; its truecolor is
+# too bright for the default ghost ceiling, so fm_composer_classify_screen reads
+# its screen with a raised one, and _fm_composer_row_is_cursor_placeholder below
+# owns the styling proof that tells it from typed text (verified live, commandcode
+# 1.73.4, 1.74.0, and 1.74.1). Cortex Code renders `Type your message...` when idle
+# and `Type to queue message...` while a turn runs, inside its bordered `›`
+# composer: a reverse-video cursor cell on the first letter, then dim text
+# (verified live, cortex 1.1.104); the plain row is what these anchors match.
+# kiro's bare `›` composer needs no entry here: see
+# FM_COMPOSER_HINTED_IDLE_RE_DEFAULT below. FM_COMPOSER_IDLE_RE overrides for an unverified harness;
 # matching is case-insensitive.
-FM_COMPOSER_IDLE_RE_DEFAULT='^Type a message\.\.\.$|^Ask anything(\.\.\.|…)|^Plan, search, build anything$|^Add a follow-up$|^Ask Devin to build features, fix bugs, or work on your code$|^Ask your question\.\.\.$'
+FM_COMPOSER_IDLE_RE_DEFAULT='^Type a message\.\.\.$|^Ask anything(\.\.\.|…)|^Plan, search, build anything$|^Add a follow-up$|^Ask Devin to build features, fix bugs, or work on your code$|^Ask your question\.\.\.$|^Type your message\.\.\.$|^Type to queue message\.\.\.$'
+
+# KIRO ONLY (fm_composer_kiro_scope): idle placeholders that carry a submit hint
+# typed input never renders, so the whole anchored row proves an empty composer
+# whatever its colour. Every other harness ignores this set. kiro-cli
+# 2.21.x draws `ask a question or describe a task ↵` in near-gray, which the
+# ghost strip removes; 2.28.0 draws the same row in the default foreground,
+# which no stripper can remove. Typed text, even the placeholder words, renders
+# with no `↵` (verified live, kiro-cli 2.28.0), so this match reads `empty` even
+# on a styled capture where an FM_COMPOSER_IDLE_RE collision reads `pending`.
+FM_COMPOSER_HINTED_IDLE_RE_DEFAULT='^ask a question or describe a task ↵$'
 
 # Opencode draws a mode/model footer line INSIDE its left-bar composer
 # ("Build · GPT-5.5 Fast OpenAI · high"). It is composer furniture, not typed
@@ -795,6 +941,10 @@ fm_composer_classify_content() {  # <bordered> <content> [idle_re] [idle_case] [
   fi
   fm_composer_normalize_trim_var content
   [ -n "$content" ] || { printf 'empty'; return 0; }
+  if [ -n "$idle_re" ] && fm_composer_kiro_scope \
+     && fm_composer_idle_matches "$content" "$FM_COMPOSER_HINTED_IDLE_RE_DEFAULT" sensitive; then
+    printf 'empty'; return 0
+  fi
   fm_composer_idle_matches "$content" "$idle_re" "$idle_case" && idle_collision=1
   # Ghost stripping can leave a REMNANT of an idle placeholder rather than
   # emptying it, because a terminal draws the cell under its cursor in reverse
@@ -906,10 +1056,10 @@ _fm_composer_titled_rule_row() {  # <trimmed-row> <plain-rule-spaces>
 
 # Row-scan results are returned through FM_COMPOSER_SCAN_* globals (bash 3.2
 # has no nameref); they are internal to this owner.
-_fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
-  local pane=$1 cy=${2:-}
+_fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap] [cortex]
+  local pane=$1 cy=${2:-} cortex_proven=${4:-0}
   local line indent left_stripped trimmed kind family side_family
-  local top_inner top_spaces='' geometry_check=0 geometry_ambiguous=0
+  local top_inner top_spaces='' geometry_check=0 geometry_ambiguous=0 titled_top=0 titled_cand=0
   local content_inner content_spaces bottom_inner bottom_spaces glyph
   local current_indent='' current_family='' row=0 top=-1 valid=0 content_rows=0
   # Complete-box results: the box containing the cursor (cursor mode) or the
@@ -917,6 +1067,10 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
   FM_COMPOSER_SCAN_BOX_TOP=-1
   FM_COMPOSER_SCAN_BOX_BOTTOM=-1
   FM_COMPOSER_SCAN_BOX_AMBIG=0
+  # 1 when the selected (bottom-most, or cursor-holding) complete box is a
+  # titled rounded box with an agent prompt glyph row that went unproven: the
+  # one shape a Cortex identity would change (see the cortex=ask capability).
+  FM_COMPOSER_SCAN_CORTEX_CANDIDATE=0
   FM_COMPOSER_SCAN_INCOMPLETE_BOX_FROM=-1
   FM_COMPOSER_SCAN_INCOMPLETE_BOX_LAST=-1
   FM_COMPOSER_SCAN_OPEN_TOP=0
@@ -1039,7 +1193,8 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
     # lower shell prompts as staleness evidence for cursorless selection.
     # Pi's cost footer can open with `$0.000`; that is furniture, not a prompt.
     if [ "$top" -lt 0 ] && fm_composer_leading_shell_glyph_var glyph "$trimmed" \
-       && ! _fm_composer_row_is_pi_status "$trimmed"; then
+       && ! _fm_composer_row_is_pi_status "$trimmed" \
+       && ! _fm_composer_row_is_cortex_status "$trimmed"; then
       FM_COMPOSER_SCAN_SHELL_ROW=$row
     elif fm_composer_leading_agent_glyph_var glyph "$trimmed"; then
       FM_COMPOSER_SCAN_BARE_ROW=$row
@@ -1065,6 +1220,8 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
       box_glyph=''
       geometry_ambiguous=0
       geometry_check=1
+      titled_top=0
+      titled_cand=0
       top_inner=$trimmed
       case "$family" in
         rounded) top_inner=${top_inner#╭}; top_inner=${top_inner%╮}; top_spaces=${top_inner//─/ } ;;
@@ -1074,7 +1231,31 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
         ascii) top_inner=${top_inner#+}; top_inner=${top_inner%+}; top_spaces=${top_inner//-/ } ;;
       esac
       case "$top_spaces" in
-        *[![:space:]]*) geometry_check=0; geometry_ambiguous=1 ;;
+        *[![:space:]]*)
+          # A TITLED top rule (Cortex Code writes the session name there,
+          # verified cortex 1.1.104) is tolerated only for a pane the caller
+          # proved is Cortex (the cortex=1 capability: tmux exact foreground
+          # process name, herdr native agent probe), only on the rounded
+          # family, and only when the title is printable ASCII embedded in
+          # the rule, so the inner still starts and ends with `─` and every
+          # title cell collapses to a space; the bottom rule and every
+          # content row are then held to that same width. The tolerance is
+          # also conditional on the box proving an agent prompt glyph row
+          # when it closes (titled_top), because a titled box with no glyph
+          # is exactly the decorative banner or dialog this rule must keep
+          # ambiguous. Without the identity every titled box stays ambiguous.
+          if [ "$cortex_proven" = 1 ] && [ "$family" = rounded ] \
+             && _fm_composer_titled_rule_inner_ok "$top_inner"; then
+            titled_top=1
+            top_spaces=${top_inner//─/ }
+            top_spaces=$(printf '%s' "$top_spaces" | LC_ALL=C sed 's/[!-~]/ /g')
+          else
+            [ "$family" != rounded ] || ! _fm_composer_titled_rule_inner_ok "$top_inner" \
+              || titled_cand=1
+            geometry_check=0
+            geometry_ambiguous=1
+          fi
+          ;;
       esac
     elif [ "$kind" = bottom ] || { [ "$kind" = ascii ] && [ "$top" -ge 0 ]; }; then
       if [ "$top" -ge 0 ] && [ "$family" = "$current_family" ] \
@@ -1099,6 +1280,9 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
             fi
           fi
         fi
+        if [ "$titled_top" = 1 ] && [ "$box_glyph_row" -lt 0 ]; then
+          geometry_ambiguous=1
+        fi
         if [ -n "$cy" ]; then
           if [ "$top" -lt "$cy" ] && [ "$cy" -le "$row" ]; then
             FM_COMPOSER_SCAN_BOX_TOP=$top
@@ -1106,6 +1290,8 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
             FM_COMPOSER_SCAN_BOX_AMBIG=$geometry_ambiguous
             FM_COMPOSER_SCAN_BOX_GLYPH_ROW=$box_glyph_row
             FM_COMPOSER_SCAN_BOX_GLYPH=$box_glyph
+            FM_COMPOSER_SCAN_CORTEX_CANDIDATE=0
+            [ "$titled_cand" != 1 ] || [ "$box_glyph_row" -lt 0 ] || FM_COMPOSER_SCAN_CORTEX_CANDIDATE=1
           fi
         else
           FM_COMPOSER_SCAN_BOX_TOP=$top
@@ -1113,6 +1299,8 @@ _fm_composer_scan_screen() {  # <plain-screen> <cursor-or-empty> [extract-wrap]
           FM_COMPOSER_SCAN_BOX_AMBIG=$geometry_ambiguous
           FM_COMPOSER_SCAN_BOX_GLYPH_ROW=$box_glyph_row
           FM_COMPOSER_SCAN_BOX_GLYPH=$box_glyph
+          FM_COMPOSER_SCAN_CORTEX_CANDIDATE=0
+          [ "$titled_cand" != 1 ] || [ "$box_glyph_row" -lt 0 ] || FM_COMPOSER_SCAN_CORTEX_CANDIDATE=1
         fi
         FM_COMPOSER_SCAN_INCOMPLETE_BOX_FROM=-1
       else
@@ -1176,9 +1364,11 @@ EOF
   fi
 }
 
-# 0 when <title> is exactly the typed Grok model/effort title shape.
-_fm_composer_grok_typed_title_ok() {  # <title>
-  local title=$1 effort model
+# 0 when <title> is exactly the typed Grok model/effort title shape. With
+# <fast>=1 the model may also carry Grok 1.0.77's single ` Fast` word, the
+# title it draws for grok-4.7-build-fast (`Grok 4.7 Fast (medium)`).
+_fm_composer_grok_typed_title_ok() {  # <title> [fast]
+  local title=$1 fast=${2:-0} effort model
   case "$title" in
     'Grok '*\ \(low\)) effort=low ;;
     'Grok '*\ \(medium\)) effort=medium ;;
@@ -1188,8 +1378,29 @@ _fm_composer_grok_typed_title_ok() {  # <title>
   esac
   model=${title#Grok }
   model=${model%" ($effort)"}
+  [ "$fast" != 1 ] || model=${model%' Fast'}
   [ -n "$model" ] || return 1
   case "$model" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+  return 0
+}
+
+# 0 when a rounded top rule's inner (corners already stripped) reads as a
+# printable ASCII TITLE embedded in the rule: it starts and ends with `─` and
+# the title between them is printable ASCII only, so a non-ASCII or malformed
+# title stays ambiguous. Rounded only: Cortex Code draws no other family. The
+# caller gates this on the cortex=1 capability.
+_fm_composer_titled_rule_inner_ok() {  # <top-inner>
+  local inner=$1 spaces
+  fm_composer_normalize_trim_var inner
+  case "$inner" in
+    '─'*'─') ;;
+    *) return 1 ;;
+  esac
+  spaces=${inner//─/ }
+  spaces=$(printf '%s' "$spaces" | LC_ALL=C sed 's/[!-~]/ /g')
+  case "$spaces" in
+    *[![:space:]]*) return 1 ;;
+  esac
   return 0
 }
 
@@ -1216,11 +1427,12 @@ _fm_composer_titled_bottom_ok() {  # <family> <bottom-inner> <top-spaces>
   # mid-dot. Only that exact suffix on a typed Grok title is known; the single
   # mid-dot column is swapped for an ASCII one so it cannot survive as residue
   # in the geometry comparison, while any other mid-dot stays non-space.
+  # Grok 1.0.77's ` Fast` model word was observed only with this suffix.
   case "$title" in
     *' · always-approve')
       # Only the rounded family was observed for this approval-title shape.
       [ "$family" = rounded ] || return 1
-      _fm_composer_grok_typed_title_ok "${title%' · always-approve'}" || return 1
+      _fm_composer_grok_typed_title_ok "${title%' · always-approve'}" 1 || return 1
       inner=${inner/' · always-approve'/' . always-approve'}
       ;;
   esac
@@ -1491,6 +1703,20 @@ _fm_composer_row_is_omp_status() {  # <trimmed-row>
 # the separated pair; a `$` cost cell must not count as a dead-shell prompt.
 _fm_composer_row_is_pi_status() {  # <trimmed-row>
   fm_composer_idle_matches "$1" "$FM_COMPOSER_PI_STATUS_RE_DEFAULT" sensitive
+}
+
+# _fm_composer_row_is_cortex_status: 0 when the trimmed row is Cortex Code's
+# mode line drawn under its composer (`>> bypass safeguards  |  teams: off  |
+# plan: off  |  guard: on ...`, verified cortex 1.1.104). Its leading `>>` would
+# otherwise read as a dead-shell prompt below the composer and make the
+# composer unprovable. The wording follows the terminal width (`teams: off` at
+# 100 columns, `teams mode: off` at 120), so the match needs the `>> ` opener,
+# a `teams` cell, and a later `plan` cell, all ` | ` separated.
+_fm_composer_row_is_cortex_status() {  # <trimmed-row>
+  case "$1" in
+    '>> '*' | '*teams*' | '*plan*) return 0 ;;
+  esac
+  return 1
 }
 
 # _fm_composer_row_is_braille_furniture: 0 when the row is non-blank and its
@@ -1875,6 +2101,7 @@ _fm_composer_row_is_composer_furniture() {  # <trimmed-row> <proof-glyph>
 _fm_composer_menu_agent_set() {  # <identity> <can-ask>
   local identity=$1 can_ask=$2 agent
   FM_COMPOSER_MENU_NEEDS_IDENTITY=0
+  FM_COMPOSER_MENU_CAN_ASK=$can_ask
   case "$identity" in
     '')
       if [ "$can_ask" = 1 ]; then FM_COMPOSER_MENU_AGENT=''; else FM_COMPOSER_MENU_AGENT=none; fi
@@ -1984,14 +2211,17 @@ _fm_composer_slash_menu_row() {  # <raw-row> <proof-glyph> <prev-col>
 # walk accepted (<entries> entry rows on ONE description column, at most one
 # selected, first entry <first-name>) are a coherent claude slash menu, else 1.
 # A menu is opened by typing `/`, so the composer's own row must hold slash
-# text; one entry may then only stand when its name is a prefix match of that
+# text that survives the ghost strip - ghost/placeholder text is not typed
+# text, so a dimmed or de-emphasized envelope proves no menu even when the
+# plain row still shows `/text` (the same guard the popup demotion holds).
+# One entry may then only stand when its name is a prefix match of that
 # text (claude fuzzy-matches, so a longer list need not prefix-match). A lone
 # `  ❯ /exit  actual payload` row over an empty composer is a live draft, never
 # a menu.
-_fm_composer_slash_menu_block_coherent() {  # <plain> <entries> <first-name>
-  local plain=$1 entries=$2 name=$3 content glyph token
+_fm_composer_slash_menu_block_coherent() {  # <plain> <screen> <styled> <entries> <first-name>
+  local plain=$1 screen=$2 styled=$3 entries=$4 name=$5 content glyph token
   content=$(_fm_composer_row_content \
-    "$(_fm_composer_screen_row "$FM_COMPOSER_FOOTER_GLYPH" "$plain")" 0)
+    "$(_fm_composer_screen_row "$FM_COMPOSER_FOOTER_GLYPH" "$screen")" "$styled")
   fm_composer_leading_agent_glyph_var glyph "$content" || return 1
   content=${content#"$glyph"}
   fm_composer_normalize_trim_var content
@@ -2017,8 +2247,8 @@ _fm_composer_slash_menu_block_coherent() {  # <plain> <entries> <first-name>
 # the one verdict that authorizes fm-send to type into the pane. Returns 1 too
 # when no envelope is glyph-proven, when a blank row sits directly beneath it,
 # or when the run holds no bare candidate at all (nothing to demote).
-_fm_composer_locate_footer_zone() {  # <plain>
-  local plain=$1 close next raw trimmed proof='' menu_col=-1 menu_grid=-1 menu_entries=0 menu_ended=0 menu_selected=0 menu_name='' menu_allowed=''
+_fm_composer_locate_footer_zone() {  # <plain> <screen> <styled>
+  local plain=$1 screen=$2 styled=$3 close next raw trimmed proof='' menu_col=-1 menu_grid=-1 menu_entries=0 menu_ended=0 menu_selected=0 menu_name='' menu_allowed=''
   FM_COMPOSER_FOOTER_AFTER=-1
   FM_COMPOSER_FOOTER_GLYPH=-1
   FM_COMPOSER_FOOTER_LAST=-1
@@ -2090,27 +2320,107 @@ _fm_composer_locate_footer_zone() {  # <plain>
     next=$((next + 1))
   done
   if [ "$menu_entries" -gt 0 ]; then
-    _fm_composer_slash_menu_block_coherent "$plain" "$menu_entries" "$menu_name" || return 1
+    _fm_composer_slash_menu_block_coherent "$plain" "$screen" "$styled" "$menu_entries" "$menu_name" || return 1
   fi
   [ "$FM_COMPOSER_SCAN_BARE_ROW" -gt "$FM_COMPOSER_FOOTER_AFTER" ] \
     && [ "$FM_COMPOSER_SCAN_BARE_ROW" -le "$FM_COMPOSER_FOOTER_LAST" ]
 }
 
+# _fm_composer_bare_is_popup_selection: 0 when bare agent-glyph <row> is the
+# selected row of a slash-command suggestion popup, not a composer of its own.
+# Claude Code 2.1.291 marks the selected suggestion with the same `❯` its
+# composer uses (`  ❯ /exit    Exit the CLI`, where 2.1.289 drew it unmarked),
+# so that row became the bottom-most bare candidate and the whole popup was
+# read as the typed text. It runs after _fm_composer_locate_footer_zone, whose
+# FM_COMPOSER_FOOTER_AFTER and FM_COMPOSER_FOOTER_GLYPH name the envelope the
+# popup sits under. Every condition must hold, so that the demotion can only
+# swap one non-empty read for another and never move a verdict toward `empty`:
+#   - the row lies below the closing row of a glyph-proven envelope;
+#   - that envelope's own glyph row leads with its agent glyph on <plain-screen>,
+#     the borderless row the caller falls back to;
+#   - that glyph row holds typed text opening with `/`, the only input that
+#     opens the popup, so the envelope it falls back to is non-empty. It is read
+#     from <screen> through _fm_composer_row_content, the same ghost-stripped
+#     view the verdict and the extractor read;
+#   - the row opens `/` (or `…`, a name truncated to its column) and carries a
+#     gap of two or more spaces before its description. A numbered-choice
+#     dialog row (`❯ 1. Yes`) has neither, and stays a bare candidate.
+#   - the entry names what the envelope typed: the entry stands for the typed
+#     token by prefix, by fuzzy containment, or by `…`-truncated tail (the
+#     truncation mark is not content). A lone draft row that merely looks
+#     selected (`❯ /exit  actual payload` over typed `/context`) is a live
+#     composer and must keep winning: demoting it would read the composer from
+#     the envelope alone and drop the draft.
+_fm_composer_bare_is_popup_selection() {  # <plain-screen> <screen> <styled> <row>
+  local plain=$1 screen=$2 styled=$3 row=$4 trimmed glyph='' rest token name
+  [ "$row" -ge 0 ] && [ "$FM_COMPOSER_FOOTER_GLYPH" -ge 0 ] \
+    && [ "$row" -gt "$FM_COMPOSER_FOOTER_AFTER" ] || return 1
+  trimmed=$(_fm_composer_screen_row "$FM_COMPOSER_FOOTER_GLYPH" "$plain")
+  fm_composer_normalize_trim_var trimmed
+  fm_composer_leading_agent_glyph_var glyph "$trimmed" || return 1
+  rest=$(_fm_composer_screen_row "$FM_COMPOSER_FOOTER_GLYPH" "$screen")
+  rest=$(_fm_composer_row_content "$rest" "$styled")
+  rest=${rest#"$glyph"}
+  fm_composer_normalize_trim_var rest
+  case "$rest" in /*) ;; *) return 1 ;; esac
+  # Scope: this exemption may only move a verdict toward `empty`, so it fires
+  # only where no engaged judge contradicts it and no identified harness owns
+  # the rows. Concretely it fires only on a styled screen for an unidentified
+  # pane on a backend that cannot supply an identity: a pane identified as
+  # the slash-menu harness goes through the engaged footer-zone walk (a
+  # refused zone there is positively not a menu, e.g. misaligned entries);
+  # any other identified harness keeps its rows as content; an unidentified
+  # pane on an identity-capable backend is asked, not exempted; and an
+  # unstyled screen carries no ghost proof, so shape alone never demotes
+  # there (a plain capture cannot tell typed text from a suggestion).
+  if [ "$styled" != 1 ] || [ "$FM_COMPOSER_MENU_AGENT" != none ] \
+     || [ "${FM_COMPOSER_MENU_CAN_ASK:-0}" != 0 ]; then
+    return 1
+  fi
+  token=${rest%% *}
+  trimmed=$(_fm_composer_screen_row "$row" "$plain")
+  fm_composer_normalize_trim_var trimmed
+  fm_composer_leading_agent_glyph_var glyph "$trimmed" || return 1
+  rest=${trimmed#*"$glyph"}
+  fm_composer_normalize_trim_var rest
+  [[ $rest =~ ^(/|…)[^[:space:]].*[[:space:]]{2,}[^[:space:]] ]] || return 1
+  name=${rest%% *}
+  name=${name//…/}
+  case "$name" in "$token"*) return 0 ;; esac
+  case "$token" in *"$name"*) return 0 ;; esac
+  return 1
+}
+
 # _fm_composer_bare_rule_sandwich: 0 when bare agent-glyph <row> sits in its
 # own titled composer: a titled rule directly above it and the screen's only
-# unmatched separator directly below it, which is that composer's closing rule.
+# unmatched separator below it, which is that composer's closing rule. Input
+# longer than the pane wraps, so the rows between the glyph row and the
+# closing rule may be its wrap rows: contiguous, non-blank, edge-free, and no
+# more than the FM_COMPOSER_PI_MAX_LINES bound a separator pair accepts.
 #
 # The cursorless staleness rule reads an unmatched separator BELOW a candidate
 # as proof the candidate is scrollback. A titled top rule never opens the
 # separator pair, so the composer's own closing rule becomes that unmatched
-# separator and a genuinely idle composer read `unknown`. Adjacency on BOTH
-# edges keeps the staleness rule intact everywhere else: a glyph stranded in
-# scrollback has transcript rows, not its own rules, around it.
+# separator and a genuinely idle composer read `unknown`. The titled rule
+# directly above and an unbroken wrap region down to the rule keep the
+# staleness rule intact everywhere else: a glyph stranded in scrollback has
+# transcript rows, not its own rules, around it.
 _fm_composer_bare_rule_sandwich() {  # <plain-screen> <row>
-  local plain=$1 row=$2 above below
+  local plain=$1 row=$2 above below close next max
   [ "$row" -ge 1 ] || return 1
-  [ "$FM_COMPOSER_SCAN_PI_LAST_SEPARATOR" -eq "$((row + 1))" ] || return 1
-  below=$(_fm_composer_screen_row "$((row + 1))" "$plain")
+  close=$FM_COMPOSER_SCAN_PI_LAST_SEPARATOR
+  max=$FM_COMPOSER_PI_MAX_LINES
+  case "$max" in ''|*[!0-9]*|0) max=8 ;; esac
+  [ "$close" -gt "$row" ] && [ "$((close - row))" -le "$max" ] || return 1
+  next=$((row + 1))
+  while [ "$next" -lt "$close" ]; do
+    below=$(_fm_composer_screen_row "$next" "$plain")
+    fm_composer_normalize_trim_var below
+    [ -n "$below" ] || return 1
+    fm_composer_row_has_edge "$below" && return 1
+    next=$((next + 1))
+  done
+  below=$(_fm_composer_screen_row "$close" "$plain")
   fm_composer_normalize_trim_var below
   _fm_composer_pi_separator_row "$below" || return 1
   above=$(_fm_composer_screen_row "$((row - 1))" "$plain")
@@ -2118,13 +2428,13 @@ _fm_composer_bare_rule_sandwich() {  # <plain-screen> <row>
   _fm_composer_titled_rule_row "$above" "${below//─/ }"
 }
 
-_fm_composer_select_cursorless() {
-  local plain=$1 generic=-1 next boundary raw trimmed glyph bare footer=0
+_fm_composer_select_cursorless() {  # <plain-screen> <screen> <styled>
+  local plain=$1 screen=$2 styled=$3 generic=-1 next boundary raw trimmed glyph bare footer=0
   FM_COMPOSER_SELECTED_KIND=
   FM_COMPOSER_SELECTED_FIRST=-1
   FM_COMPOSER_SELECTED_LAST=-1
   FM_COMPOSER_SELECTED_AMBIG=0
-  if _fm_composer_locate_footer_zone "$plain"; then footer=1; fi
+  if _fm_composer_locate_footer_zone "$plain" "$screen" "$styled"; then footer=1; fi
   if [ "$FM_COMPOSER_SCAN_BOX_BOTTOM" -ge 0 ]; then
     generic=$FM_COMPOSER_SCAN_BOX_BOTTOM
     FM_COMPOSER_SELECTED_KIND=box
@@ -2136,9 +2446,10 @@ _fm_composer_select_cursorless() {
   # harness's own furniture, never a composer. The envelope it sits under is
   # what the screen actually shows, so when that envelope's proving glyph row
   # is itself borderless, the bare candidate moves UP to it; otherwise the
-  # envelope (box, left bar) stays selected on its own.
+  # envelope (box, left bar) stays selected on its own. The selected row of the
+  # slash-command popup under that envelope is demoted the same way.
   bare=$FM_COMPOSER_SCAN_BARE_ROW
-  if [ "$footer" = 1 ]; then
+  if [ "$footer" = 1 ] || _fm_composer_bare_is_popup_selection "$plain" "$screen" "$styled" "$bare"; then
     trimmed=$(_fm_composer_screen_row "$FM_COMPOSER_FOOTER_GLYPH" "$plain")
     fm_composer_normalize_trim_var trimmed
     if fm_composer_leading_agent_glyph_var glyph "$trimmed"; then
@@ -2194,7 +2505,19 @@ _fm_composer_select_cursorless() {
   fi
   if [ "$FM_COMPOSER_SELECTED_KIND" = bare ]; then
     next=$((FM_COMPOSER_SELECTED_LAST + 1))
-    while :; do
+    # In the kiro scope a hinted idle placeholder is the whole composer, so the
+    # row below it (kiro's `/copy to clipboard` footer) is never wrapped input.
+    if fm_composer_kiro_scope; then
+      trimmed=$(_fm_composer_screen_row "$FM_COMPOSER_SELECTED_FIRST" "$plain")
+      fm_composer_normalize_trim_var trimmed
+      if fm_composer_leading_agent_glyph_var glyph "$trimmed"; then
+        trimmed=${trimmed#*"$glyph"}
+        fm_composer_normalize_trim_var trimmed
+        fm_composer_idle_matches "$trimmed" "$FM_COMPOSER_HINTED_IDLE_RE_DEFAULT" sensitive \
+          && next=-1
+      fi
+    fi
+    while [ "$next" -ge 0 ]; do
       raw=$(_fm_composer_screen_row "$next" "$plain")
       trimmed=$raw
       fm_composer_normalize_trim_var trimmed
@@ -2249,19 +2572,22 @@ _fm_composer_select_cursorless() {
 }
 
 fm_composer_extract_selected_content() {  # <caps> <screen> [identity]
-  local caps=$1 screen=$2 identity=${3:-} styled=0 kv plain row raw content glyph joined='' footer_re prompt_row=-1
+  local caps=$1 screen=$2 identity=${3:-} styled=0 has_identity=0 kv plain row raw content glyph joined='' footer_re prompt_row=-1
   local leading_blank=1 placeholder_position=0 prompt_is_shell=0 cwd_start
   footer_re=${FM_COMPOSER_LEFTBAR_FOOTER_RE:-$FM_COMPOSER_LEFTBAR_FOOTER_RE_DEFAULT}
   while IFS= read -r kv; do
     [ "$kv" = styled=1 ] && styled=1
+    [ "$kv" = identity=1 ] && has_identity=1
   done <<EOF
 $caps
 EOF
   plain=$(printf '%s\n' "$screen" | fm_composer_strip_ansi)
   # The harness is the caller's to name; unnamed, a slash menu is not furniture.
-  _fm_composer_menu_agent_set "$identity" 0
+  # The backend's identity capability rides along so an unidentified pane on
+  # an identity-capable backend stays askable instead of demoting.
+  _fm_composer_menu_agent_set "$identity" "$has_identity"
   _fm_composer_scan_screen "$plain" '' 1
-  _fm_composer_select_cursorless "$plain" || return 1
+  _fm_composer_select_cursorless "$plain" "$screen" "$styled" || return 1
   row=$FM_COMPOSER_SELECTED_FIRST
   cwd_start=-1
   if [ "$FM_COMPOSER_SELECTED_KIND" = leftbar ]; then
@@ -2545,9 +2871,35 @@ _fm_composer_muse_tips() {
   printf '%s' "$out"
 }
 
+# Hermes TUI 0.21.7: profile-prefixed ❯ prompt immediately below the status
+# rule; placeholder text is dim, while typed drafts are bright. Identity is
+# required, and dialogs, wrapped drafts, non-ready status and unstyled reads
+# remain unproven. The hook record, never this row, owns semantic busy state.
+_fm_composer_hermes_state() {  # <screen> <styled>
+  local screen=$1 styled=$2 stripped
+  [ "$styled" = 1 ] || { printf 'unknown'; return; }
+  # The busy hint uses xterm orange 178, above the shared dim threshold.
+  # Strip only the captured native synthetic cursor chip plus that exact hint;
+  # the same words typed in the normal bright input color remain a draft.
+  local esc=$'\033' hint
+  hint="${esc}[38;5;231m${esc}[48;5;178mC${esc}[38;5;178m${esc}[49mtrl+C to interrupt…${esc}[39m"
+  screen=${screen//"$hint"/}
+  stripped=$(printf '%s\n' "$screen" | fm_composer_strip_ghost | fm_composer_strip_ansi)
+  printf '%s\n' "$stripped" | awk '
+    { rows[NR]=$0 }
+    END {
+      last=NR; while (last>0 && rows[last] ~ /^[[:space:]]*$/) last--
+      # Never interpret a palette or arbitrary output as the composer.
+      if (last<2 || rows[last] !~ /^[[:space:]]*([a-z0-9][a-z0-9_-]*[[:space:]]+)?❯/) { print "unknown"; exit }
+      if (rows[last-1] !~ /^[[:space:]]*─[[:space:]]+.*│.*│/) { print "unknown"; exit }
+      text=rows[last]; sub(/^[[:space:]]*([a-z0-9][a-z0-9_-]*[[:space:]]+)?❯[[:space:]]*/, "", text)
+      if (text ~ /^[[:space:]]*$/) print "empty"; else print "pending"
+    }'
+}
+
 fm_composer_classify_screen() {  # <caps> <screen> [cursor_row] [identity]
   local caps=$1 screen=$2 cy=${3:-} identity=${4:-}
-  local styled=0 cursor=0 has_identity=0 kv plain
+  local styled=0 cursor=0 has_identity=0 cortex_proven=0 cortex_ask=0 kv plain
   # Note the dialog before any early return so a pending picker is still named.
   fm_composer_note_blocking_dialog "$screen" || true
   while IFS= read -r kv; do
@@ -2555,6 +2907,8 @@ fm_composer_classify_screen() {  # <caps> <screen> [cursor_row] [identity]
       styled=1) styled=1 ;;
       cursor=1) cursor=1 ;;
       identity=1) has_identity=1 ;;
+      cortex=1) cortex_proven=1 ;;
+      cortex=ask) cortex_ask=1 ;;
     esac
   done <<EOF
 $caps
@@ -2567,6 +2921,7 @@ EOF
       commandcode|cmd)
         local FM_COMPOSER_GHOST_LUMA_MAX=160
         ;;
+      cortex) cortex_proven=1 ;;
     esac
   fi
   local FM_COMPOSER_GHOST_PALETTE='' FM_COMPOSER_GHOST_TEXT=''
@@ -2582,9 +2937,22 @@ EOF
   if [ -n "$cy" ]; then
     case "$cy" in *[!0-9]*) printf 'unknown'; return 0 ;; esac
   fi
+  if [ "$has_identity" = 1 ] && [ "${identity%%$'\t'*}" = hermes ]; then
+    _fm_composer_hermes_state "$screen" "$styled"
+    return
+  fi
   _fm_composer_menu_agent_set "$identity" "$has_identity"
   plain=$(printf '%s\n' "$screen" | fm_composer_strip_ansi)
-  _fm_composer_scan_screen "$plain" "$cy"
+  _fm_composer_scan_screen "$plain" "$cy" '' "$cortex_proven"
+  # The lazy Cortex identity pass: only a caller that asked for it
+  # (cortex=ask), has not yet supplied an identity, and sees a titled rounded
+  # glyph box as its selected shape needs the probe; every other read keeps
+  # its verdict without one.
+  if [ "$cortex_ask" = 1 ] && [ "$has_identity" = 1 ] && [ -z "$identity" ] \
+     && [ "$FM_COMPOSER_SCAN_CORTEX_CANDIDATE" = 1 ]; then
+    printf 'need-identity'
+    return 0
+  fi
   if [ -n "$cy" ]; then
     # Cursor mode (tmux): the shape CONTAINING the cursor is the composer.
     if [ "$FM_COMPOSER_SCAN_UNSAFE" = 1 ]; then
@@ -2642,13 +3010,7 @@ EOF
   # No cursor: the bottom-most shape wins, with the pi-separator staleness
   # rules layered on (a live pi composer pair below the generic candidate
   # proves that candidate stale).
-  if ! _fm_composer_select_cursorless "$plain"; then
-    # A menu-shaped block under a rule-bounded composer is read only for the
-    # harness that draws it, so ask the adapter's identity probe once.
-    if [ "$FM_COMPOSER_MENU_NEEDS_IDENTITY" = 1 ]; then
-      printf 'need-identity'
-      return 0
-    fi
+  if ! _fm_composer_select_cursorless "$plain" "$screen" "$styled"; then
     printf 'unknown'
     return 0
   fi
@@ -2685,7 +3047,7 @@ EOF
 }
 
 # fm_composer_submit_retry_core: the ONE verify-and-retry-Enter submit loop
-# for the cursor-less backends (cmux, orca, zellij), parameterised by the
+# for the cursor-less backends (cmux, orca, zellij, tern), parameterised by the
 # adapter's send-key and composer-state functions. The caller has already
 # typed the text ONCE (send_literal) and settled; this loop submits with
 # Enter, re-reading the composer verdict, and retries Enter ONLY - never

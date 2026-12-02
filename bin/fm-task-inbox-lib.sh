@@ -12,14 +12,14 @@
 # none of them restates the format.
 #
 # Design (captain-adopted, data/fm-send-reliability-reframe-s1/report.md): the
-# payload moves to the filesystem, which is reliable; the terminal carries only
-# a short constant doorbell line. While the endpoint remains available, that
-# line can be retried when delivery is uncertain. A
+# payload moves to the filesystem, which is reliable; the backend endpoint carries
+# only a short constant doorbell line. While the endpoint remains available, that
+# line does not need to be reliable because ringing it again is free. A
 # duplicated doorbell is a no-op by construction (the worker finds the inbox
 # empty or already handled), and a swallowed doorbell is detected by the
 # absence of acknowledgement and reaches bounded retry or stale recovery.
 # A positively dead or missing endpoint bypasses that schedule without being
-# typed into, and its unhandled record surfaces through the ordinary stale wake
+# submitted to, and its unhandled record surfaces through the ordinary stale wake
 # into stuck-crewmate-recovery.
 #
 # Secondmate batch classification: coalesce only an identical waiting-record
@@ -83,13 +83,14 @@
 # composer; an unsubmitted copy of this doorbell is retried. After
 # FM_TASK_INBOX_RING_MAX attempts without an acknowledgement it escalates. The
 # caller owns the busy and recovery-grade endpoint checks: due actions deferred
-# by a busy pane consume a separate durable consecutive-poll budget,
+# by the caller's delivery guard consume a separate durable consecutive-poll budget,
 # FM_TASK_INBOX_BUSY_MAX. At that bound the same escalation path surfaces a
 # stuck-busy reason without typing. A non-busy due check or acknowledgement resets
 # this budget. A stuck-busy escalation also owes the record one post-busy ring
 # (due action `postbusy`): the caller rings it the first time it observes the
 # lane non-busy, never while busy, and spends the mark by that attempt, so a
 # busy lane that goes idle still receives the doorbell its busy turn swallowed.
+# fm-busy-lib.sh owns the backend-specific delivery guard.
 # Fire-and-forget retries remain outside escalation. A positively dead or
 # missing endpoint skips delivery and the ladder and escalates directly.
 # This library owns the schedule, durable budgets, and escalation marker.
@@ -201,6 +202,11 @@ fm_task_inbox_state_for() {  # <state-dir> <task-id>
   else
     printf '%s/parent-route' "$1"
   fi
+}
+
+# Serializes a local inbox enqueue with parking the same task.
+fm_task_inbox_delivery_lock_path() {  # <state-dir> <task-id>
+  printf '%s/.%s.inbox-delivery.lock' "$1" "$2"
 }
 
 fm_task_inbox_handled_dir() {  # <state-dir> <task-id>
@@ -338,8 +344,8 @@ fm_task_inbox_write() {  # <state-dir> <task-id> <text> [delivery-mode]
 }
 
 # Durably enqueue one steer at most once: when a record with the exact same
-# body already exists - unhandled or already acknowledged in handled/ - no new
-# record is written and the existing record's path is printed instead.
+# body and delivery mode already exists, unhandled or acknowledged in handled/,
+# no new record is written and the existing record's path is printed instead.
 # This is the enqueue primitive for a transport that can fail with completion
 # unknown (the remote steer leg over ssh): the caller's safe recovery is to run
 # the same enqueue again, and this dedup is what makes the re-run land on the
@@ -350,13 +356,18 @@ fm_task_inbox_write() {  # <state-dir> <task-id> <text> [delivery-mode]
 # a repeated identical local steer is a deliberate new instruction.
 fm_task_inbox_write_idempotent() {  # <state-dir> <task-id> <text> [delivery-mode]
   local state=$1 task=$2 text=$3 delivery_mode=${4:-} dir lock want have f rec='' status=0
+  local first_line=${3%%$'\n'*} scan_dir
   dir=$(fm_task_inbox_dir "$state" "$task")
   mkdir -p "$dir/handled" || return 1
   lock="$dir/.seq.lock"
   fm_task_inbox_lock_acquire "$lock" || return 1
   if want=$(mktemp "$dir/.dedup.XXXXXX") && have=$(mktemp "$dir/.dedup.XXXXXX"); then
     if printf '%s' "$text" > "$want"; then
-      for f in "$dir"/*.msg "$dir/handled"/*.msg; do
+      # One grep per directory replaces per-record parsing of unrelated history.
+      # Header/other-line hits are harmless: mode and exact body still decide.
+      # Empty bodies also match the separator, including empty legacy records.
+      [ -n "$text" ] || first_line=--
+      while IFS= read -r -d '' f; do
         if [ ! -e "$f" ]; then
           case "$f" in
             "$dir"/*.msg)
@@ -384,7 +395,17 @@ fm_task_inbox_write_idempotent() {  # <state-dir> <task-id> <text> [delivery-mod
         [ ! -e "$dir/handled/${f##*/}" ] || f="$dir/handled/${f##*/}"
         rec=$f
         break
-      done
+      done < <(
+        # Expand handled/ only AFTER scanning pending records: an acknowledgement
+        # racing grep must remain visible even if its original path disappeared.
+        for scan_dir in "$dir" "$dir/handled"; do
+          # A read/argument-limit error must not turn an exact retry into a new
+          # request. Fall back to the original scan only on error, not no-match.
+          LC_ALL=C grep -lFx --null -- "$first_line" "$scan_dir"/*.msg 2>/dev/null || {
+            [ "$?" -eq 1 ] || printf '%s\0' "$scan_dir"/*.msg
+          }
+        done
+      )
     else
       status=1
     fi
@@ -678,10 +699,13 @@ fm_task_inbox_clear_retry() {  # <state-dir> <task-id> <record-path>
 # An empty inbox also resets the ladder bookkeeping so the next message starts
 # a fresh ladder.
 fm_task_inbox_due_action() {  # <state-dir> <task-id>
-  local dir oldest base now grace max ladder rec_base count last
+  local dir oldest base now grace max ladder rec_base count last mark
   dir=$(fm_task_inbox_dir "$1" "$2")
   if ! oldest=$(fm_task_inbox_oldest_unhandled "$1" "$2"); then
-    rm -f "$dir/.ring-state" "$dir/.escalated" "$dir/.busy-state" "$dir/.busy-escalated" 2>/dev/null || true
+    # Normally all absent; test first so an idle poll forks no rm per task.
+    for mark in "$dir/.ring-state" "$dir/.escalated" "$dir/.busy-state" "$dir/.busy-escalated"; do
+      if [ -e "$mark" ] || [ -L "$mark" ]; then rm -f "$mark" 2>/dev/null || true; fi
+    done
     # The one retry ring exists only while config/wait-no-turns is present.
     # Absent, a mark is left untouched and the inbox stays quiet, as before.
     if [ -e "${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}/wait-no-turns" ]; then

@@ -19,297 +19,8 @@ TASKS_AXI_BIN=$(command -v tasks-axi || true)
 command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
 command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; exit 0; }
 
-make_home() {  # <name>
-  local home="$TMP_ROOT/$1" fakebin
-  mkdir -p "$home/data" "$home/state" "$home/config" "$home/projects"
-  fm_test_tasks_toml "$home/.tasks.toml"
-  cat > "$home/data/backlog.md" <<'EOF'
-## In flight
-
-## Queued
-
-## Done
-EOF
-  fakebin=$(fm_fakebin "$home")
-  fm_fake_exit0 "$fakebin" tmux treehouse no-mistakes gh gh-axi
-  printf '%s\n' "$home"
-}
-
-# The Lavish review adapter, run against this suite's isolated home. The
-# machine-wide process-event claim root is redirected into the fixture so arming
-# a review here can never contend with a real one on this machine.
-run_lavish() {  # <home> <command args...>
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
-    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_PROCEVENT_CLAIM_ROOT="$home/procevent-claims" \
-    "$ROOT/bin/fm-procevent-lavish.sh" "$@"
-}
-
-# The generic process-event runner, run against this suite's isolated home and
-# its own claim root, so a review armed here can never contend with a real one.
-run_procevent() {  # <home> <command args...>
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
-    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
-    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_CONFIG_OVERRIDE="$home/config" \
-    FM_PROCEVENT_CLAIM_ROOT="$home/procevent-claims" \
-    "$ROOT/bin/fm-procevent.sh" "$@"
-}
-
-run_bearings() {  # <home> [extra args]
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_BEARINGS_NOW=2026-07-14T12:00:00Z \
-    "$BEARINGS" --json "$@"
-}
-
-run_teardown() {  # <home> <id>
-  local home=$1 id=$2
-  PATH="$home/fakebin:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
-    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_CONFIG_OVERRIDE="$home/config" "$TEARDOWN" "$id"
-}
-
-tasks_in() {  # <home> <tasks-axi args...>
-  local home=$1
-  shift
-  (cd "$home" && tasks-axi "$@")
-}
-
-run_captain() {  # <home> <command args...>
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
-    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-captain-hold.sh" "$@"
-}
-
-# Completes <id>'s captain-call inventory through a separate held task, because
-# the origin task is never accepted as its own inventory entry.
-complete_through_sibling() {  # <home> <origin-id>
-  local home=$1 id=$2
-  run_captain "$home" hold "$id-call" --title "Sibling captain call for $id" \
-    --reason "captain must decide the sibling call" --repo sample --origin "$id" >/dev/null \
-    && run_captain "$home" complete "$id" "$id-call"
-}
-
-request_reconciles() {  # <home> <source-id> <task-id>...
-  local home=$1 source_id=$2 id
-  shift 2
-  run_captain "$home" bind "$source_id" >/dev/null || return 1
-  for id in "$@"; do printf '%s\n' "$id"; done \
-    | run_captain "$home" reconcile-requests --source-id "$source_id" \
-        --source "captured board result" >/dev/null
-}
-
-configure_merged_github() {  # <home>
-  local home=$1
-  cat > "$home/fakebin/gh" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FM_TEST_GH_LOG"
-case "${1:-} ${2:-}" in
-  "pr view")
-    case " $* " in
-      *statusCheckRollup*)
-        printf '%s\n' '{"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","headRefOid":"1111111111111111111111111111111111111111","baseRefName":"main","statusCheckRollup":[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}'
-        ;;
-      *headRefOid*) printf '%s\n' 1111111111111111111111111111111111111111 ;;
-    esac
-    ;;
-  "pr merge") printf 'merged:\n  number: %s\n  status: ok\n' "${3:-}" ;;
-  "api graphql")
-    printf '%s\n' 'state=MERGED' 'merged=true' 'queued=false' 'base=main'
-    ;;
-  "api --paginate")
-    case " $* " in
-      *merge_queue*) ;;
-      *) printf '%s\n' '[]' ;;
-    esac
-    ;;
-  "api repos/"*) printf '%s\n' '{"name":"main","protected":false}' ;;
-esac
-SH
-  cat > "$home/fakebin/gh-axi" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FM_TEST_GH_AXI_LOG"
-case "${1:-} ${2:-}" in
-  "pr view") printf 'pull_request:\n  number: %s\n  state: merged\n' "${3:-}" ;;
-esac
-SH
-  chmod +x "$home/fakebin/gh" "$home/fakebin/gh-axi"
-  : > "$home/gh.log"
-  : > "$home/gh-axi.log"
-}
-
-run_pr_merge() {  # <home> <id> <url>
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
-    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_CONFIG_OVERRIDE="$home/config" FM_TEST_GH_LOG="$home/gh.log" \
-    FM_TEST_GH_AXI_LOG="$home/gh-axi.log" "$ROOT/bin/fm-pr-merge.sh" "$@"
-}
-
-wait_for_test_file() {  # <path> <pid>
-  local path=$1 pid=$2 i=0
-  while [ "$i" -lt 500 ]; do
-    [ -e "$path" ] && return 0
-    kill -0 "$pid" 2>/dev/null || return 1
-    sleep 0.01
-    i=$((i + 1))
-  done
-  return 1
-}
-
-install_reused_task_barriers() {  # <home>
-  local home=$1
-  cat > "$home/fakebin/perl" <<'SH'
-#!/usr/bin/env bash
-if [ "${FM_TEST_REUSE_TEARDOWN:-}" = 1 ] \
-    && [ ! -e "${FM_TEST_REUSE_TEARDOWN_ONCE:-}" ]; then
-  : > "$FM_TEST_REUSE_TEARDOWN_ONCE"
-  : > "$FM_TEST_REUSE_TEARDOWN_READY"
-  while [ ! -e "$FM_TEST_REUSE_TEARDOWN_RELEASE" ]; do
-    "$FM_TEST_REAL_SLEEP" 0.01
-  done
-fi
-exec "$FM_TEST_REAL_PERL" "$@"
-SH
-  cat > "$home/fakebin/sleep" <<'SH'
-#!/usr/bin/env bash
-if [ "${FM_TEST_REUSE_MERGE:-}" = 1 ] && [ "${1:-}" = 0.1 ] \
-    && [ ! -e "${FM_TEST_REUSE_MERGE_ONCE:-}" ]; then
-  : > "$FM_TEST_REUSE_MERGE_ONCE"
-  : > "$FM_TEST_REUSE_MERGE_READY"
-  while [ ! -e "$FM_TEST_REUSE_MERGE_RELEASE" ]; do
-    "$FM_TEST_REAL_SLEEP" 0.01
-  done
-fi
-exec "$FM_TEST_REAL_SLEEP" "$@"
-SH
-  chmod +x "$home/fakebin/perl" "$home/fakebin/sleep"
-}
-
-# The retired command surface, kept for one release as a shim; in-flight
-# pre-collapse work still drives the lifecycle through these spellings.
-run_shim() {  # <home> <command args...>
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
-    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_CONFIG_OVERRIDE="$home/config" "$ROOT/bin/fm-decision-hold.sh" "$@"
-}
-
-write_origin_meta() {  # <home> <id> [kind]
-  local home=$1 id=$2 kind=${3:-scout}
-  fm_write_meta "$home/state/$id.meta" \
-    "window=firstmate:fm-$id" \
-    "worktree=$home/projects/missing-$id" \
-    "project=$home/projects/sample" \
-    "harness=codex" \
-    "kind=$kind" \
-    "mode=$kind" \
-    "spawn_gen=fixture-$id"
-}
-
-# --- markdown-to-beads migration resolution ----------------------------------
-#
-# A home on the Beads backend no longer carries the legacy markdown ids a scout
-# report attested: fm-hold-migration rehomed each held row under a prefixed fm-
-# id and recorded its markdown identity in the row's notes as the exact line
-# "migrated from data/backlog.md id <legacy id>". The fixture graph is driven
-# through bd directly where possible because the npm-published tasks-axi ships
-# the markdown backend only; the hold itself needs a beads-capable tasks-axi,
-# so that family probes once and skips itself with an explicit reason on
-# markdown-only installs, mirroring tests/fm-control-relaunch.test.sh.
-
-# Build a fixture home whose configured backend is a scratch Beads graph.
-# Echoes "<home>|<graph-beads-dir>". The graph repo dir is named "fm" because
-# bd derives the row-id prefix from the repo directory name.
-make_beads_home() {  # <name>
-  local name=$1 case_dir home graph fb
-  case_dir="$TMP_ROOT/$name"
-  home="$case_dir/home"
-  graph="$case_dir/fm"
-  mkdir -p "$home/data" "$home/config" "$home/projects" "$graph"
-  (umask 077; mkdir -p "$home/state")
-  git -C "$graph" init -q
-  if ! (cd "$graph" && bd init >"$case_dir/bd-init.log" 2>&1); then
-    cat "$case_dir/bd-init.log" >&2
-    fail "fixture bd init failed on $graph"
-  fi
-  cat > "$home/.tasks.toml" <<EOF
-backend = "beads"
-
-[beads]
-path = "$graph/.beads"
-binary = "bd"
-prefix = "fm"
-
-[markdown]
-path = "data/backlog.md"
-archive = "data/done-archive.md"
-done_keep = 10
-EOF
-  fb=$(fm_fakebin "$home")
-  fm_fake_exit0 "$fb" tmux treehouse no-mistakes gh gh-axi
-  printf '%s\n' "$home|$graph/.beads"
-}
-
-bdrow() {  # <beads-dir> <args...>
-  BEADS_DIR="$1" bd "${@:2}"
-}
-
-# One capability probe for the migration family: can the installed tasks-axi
-# operate on a beads-backed home? The npm-published tasks-axi cannot, and the
-# hold fixture needs its beads backend; those installs skip with this reason.
-probe_tasks_axi_beads() {
-  local probe_home="$TMP_ROOT/.probe" probe_graph="$TMP_ROOT/.probe-fm"
-  rm -rf "$probe_home" "$probe_graph"
-  mkdir -p "$probe_home/data" "$probe_graph"
-  git -C "$probe_graph" init -q
-  (cd "$probe_graph" && bd init >/dev/null 2>&1) || return 1
-  cat > "$probe_home/.tasks.toml" <<PROBEEOF
-backend = "beads"
-
-[beads]
-path = "$probe_graph/.beads"
-binary = "bd"
-prefix = "fm"
-PROBEEOF
-  (cd "$probe_home" && tasks-axi list) >/dev/null 2>&1
-}
-TASKS_AXI_BEADS_OK=0
-if bd --version >/dev/null 2>&1 && jq --version >/dev/null 2>&1 \
-   && probe_tasks_axi_beads; then
-  TASKS_AXI_BEADS_OK=1
-fi
-
-require_tasks_axi_beads() {  # <what>
-  [ "$TASKS_AXI_BEADS_OK" = 1 ] && return 0
-  pass "skipped on markdown-only tasks-axi: $1"
-  return 1
-}
-
-write_scout_with_attested_inventory() {  # <home> <scout-id> <keys>
-  local home=$1 scout=$2 keys=$3
-  mkdir -p "$home/data/$scout"
-  fm_write_meta "$home/state/$scout.meta" \
-    "window=firstmate:fm-$scout" \
-    "worktree=$home/projects/missing-$scout" \
-    "project=$home/projects/sample" \
-    "harness=codex" \
-    "kind=scout" \
-    "spawn_gen=fixture-$scout" \
-    "decisions_reviewed=1" \
-    "decision_keys=$keys"
-  printf 'done: report complete\n' > "$home/state/$scout.status"
-  printf '# Report\n\nThe investigation finished.\n' > "$home/data/$scout/report.md"
-}
+# shellcheck source=tests/captain-hold-helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/captain-hold-helpers.sh"
 
 test_verify_resolves_a_hold_migrated_to_beads_notes() {
   local fixture home beads scout
@@ -812,8 +523,9 @@ EOF
 # behind the answered task is released by the close, and the completion gate is
 # satisfied only by a recorded answer.
 test_answer_records_and_closes() {
-  local home id json show
+  local home id json show shape
   home=$(make_home answer-close)
+  touch "$home/config/hold-answer-words"
   id=sample-guard-review
   mkdir -p "$home/data/$id"
   tasks_in "$home" add "$id" "Guard the answer path" --kind scout --repo sample --start >/dev/null \
@@ -835,6 +547,15 @@ test_answer_records_and_closes() {
     > "$home/empty-answer.out" 2> "$home/empty-answer.err"; then
     fail "answer accepted an empty captain decision"
   fi
+  for shape in A b 7 '(c)' 'D.' 'e)' 'A ' ' b'; do
+    printf '%s\n' "$shape" > "$home/option-only.txt"
+    if run_captain "$home" answer sample-guard-call --decision-file "$home/option-only.txt" \
+      > "$home/option-answer.out" 2> "$home/option-answer.err"; then
+      fail "answer accepted option $shape without its displayed meaning"
+    fi
+    assert_grep "include the displayed option words" "$home/option-answer.err" \
+      "the refusal of option $shape did not ask for the displayed option words"
+  done
   if run_captain "$home" answer sample-guard-call > "$home/bare-answer.out" 2> "$home/bare-answer.err"; then
     fail "answer accepted a close with no captain decision file at all"
   fi
@@ -860,6 +581,8 @@ test_answer_records_and_closes() {
   assert_contains "$show" "Resolution mode: answered" "the answered task did not record its close path"
   assert_contains "$show" "Captain chose the guard option." \
     "the answered task did not record the captain decision text"
+  assert_contains "$show" "Selected answer: Captain chose the guard option." \
+    "the answered task did not expose its deterministic selected-answer field"
   run_captain "$home" answer sample-guard-call --decision-file "$home/guard-decision.txt" >/dev/null \
     || fail "identical answer retry was not idempotent"
   printf 'Captain chose something else entirely.\n' > "$home/drifted.txt"
@@ -880,6 +603,155 @@ test_answer_records_and_closes() {
       and (.landed | any(.id == "sample-guard-call") | not)
   ' >/dev/null || fail "an answered captain call still renders somewhere it should not: $json"
   pass "answer records the captain's words, closes idempotently, and releases routed work"
+}
+
+test_answer_words_are_opt_in() {
+  local home settings path out show answer label
+  for settings in unconfigured existing-settings; do
+    home=$(make_home "answer-default-$settings")
+    if [ "$settings" = existing-settings ]; then
+      touch "$home/config/hold-pr-settle" "$home/config/park-on-review" "$home/config/auto-land"
+    fi
+    for path in direct bare labelled blank free-text release; do
+      run_captain "$home" hold "sample-$path" --title "Choose the start state" \
+        --reason "A: Off until checks pass. B: On now." --repo sample >/dev/null \
+        || fail "could not register $settings $path call"
+      answer=A label=''
+      case "$path" in
+        direct|release)
+          printf 'A\n' > "$home/decision.txt"
+          if [ "$path" = release ]; then
+            out=$(run_captain "$home" answer "sample-$path" --decision-file "$home/decision.txt" --release) \
+              || fail "$settings release refused a bare option"
+          else
+            out=$(run_captain "$home" answer "sample-$path" --decision-file "$home/decision.txt") \
+              || fail "$settings answer refused a bare option"
+          fi
+          ;;
+        *)
+          case "$path" in
+            labelled) label='Off until checks pass.' ;;
+            blank) label=' ' ;;
+            free-text) answer='Keep it off for now' ;;
+          esac
+          out=$(printf 'sample-%s\t%s\t%s\n' "$path" "$answer" "$label" \
+            | run_captain "$home" answers --source "default fixture") \
+            || fail "$settings answers refused $path input"
+          assert_contains "$out" "closed: sample-$path" "$settings $path did not close"
+          ;;
+      esac
+      show=$(tasks_in "$home" show "sample-$path" --full)
+      if [ "$path" = release ]; then
+        assert_contains "$show" "state: queued" "default release completed the work"
+        assert_contains "$show" "Resolution mode: released" "default release lost its mode"
+      else
+        assert_contains "$show" "state: done" "$settings $path left the call open"
+        assert_contains "$show" "Resolution mode: answered" "$settings $path lost its mode"
+      fi
+      case "$show" in
+        *"Selected answer:"*) fail "$settings $path added an opt-in resolution field" ;;
+      esac
+      case "$path" in
+        bare|labelled|blank|free-text)
+          assert_contains "$show" "Answer: $answer" "$settings $path lost the raw answer"
+          if [ -n "$label" ]; then
+            assert_contains "$show" "Answer as shown to the captain: $label" \
+              "$settings $path changed the existing label record"
+          fi
+          ;;
+      esac
+    done
+  done
+  pass "answer intake and resolution records stay unchanged without the dedicated opt-in"
+}
+
+# The opt-in must preserve the displayed words without inferring missing labels.
+test_option_answers_keep_their_displayed_words() {
+  local home show out rc shape n=0
+  home=$(make_home option-words)
+  touch "$home/config/hold-answer-words"
+  for shape in A b 7 '(c)' 'D.' 'e)' 'A ' ' b'; do
+    n=$((n + 1))
+    run_captain "$home" hold "sample-option-$n" --title "Choose the start state" \
+      --reason "Should the feature start enabled? A: Off until checks pass. B: On now." \
+      --repo sample >/dev/null || fail "could not register option call $n"
+    rc=0
+    out=$(printf 'sample-option-%s\t%s\t\n' "$n" "$shape" \
+      | run_captain "$home" answers --source "option fixture") || rc=$?
+    [ "$rc" -ne 0 ] || fail "answers reported success for option $shape without its displayed meaning"
+    assert_contains "$out" "skipped: sample-option-$n (option $shape requires its displayed meaning)" \
+      "answers did not name the missing meaning for option $shape"
+    show=$(tasks_in "$home" show "sample-option-$n" --full)
+    assert_contains "$show" "held: yes" "option $shape without its meaning released the call"
+    assert_contains "$show" "state: queued" "option $shape without its meaning closed the call"
+  done
+
+  rc=0
+  out=$(printf 'sample-option-1\tA\t \n' \
+    | run_captain "$home" answers --source "option fixture") || rc=$?
+  [ "$rc" -ne 0 ] || fail "answers reported success for option A with a blank label"
+  assert_contains "$out" "skipped: sample-option-1 (option A requires its displayed meaning)" \
+    "answers did not name the missing meaning for option A with a blank label"
+  show=$(tasks_in "$home" show sample-option-1 --full)
+  assert_contains "$show" "held: yes" "option A with a blank label released the call"
+
+  out=$(printf 'sample-option-1\tA\tOff until checks pass.\n' \
+    | run_captain "$home" answers --source "option fixture") \
+    || fail "answers refused an option with its displayed meaning"
+  assert_contains "$out" "closed: sample-option-1" "the labelled option did not close its call"
+  show=$(tasks_in "$home" show sample-option-1 --full)
+  assert_contains "$show" "state: done" "the labelled option left its call open"
+  assert_contains "$show" "Answer: A" "the labelled option lost the raw selection"
+  assert_contains "$show" "Answer as shown to the captain: Off until checks pass." \
+    "the labelled option lost its displayed meaning"
+  assert_contains "$show" "Selected answer: Off until checks pass." \
+    "the labelled option did not expose its selected-answer field"
+
+  out=$(printf 'sample-option-2\tKeep it off for now\t\n' \
+    | run_captain "$home" answers --source "option fixture") \
+    || fail "answers refused a free-text answer without a label"
+  assert_contains "$out" "closed: sample-option-2" "the free-text answer did not close its call"
+  show=$(tasks_in "$home" show sample-option-2 --full)
+  assert_contains "$show" "state: done" "the free-text answer left its call open"
+  assert_contains "$show" "Selected answer: Keep it off for now" \
+    "the free-text answer did not expose its selected-answer field"
+
+  out=$(printf 'sample-option-6\tKeep it off for now\t \n' \
+    | run_captain "$home" answers --source "option fixture") \
+    || fail "answers refused a free-text answer with a blank label"
+  assert_contains "$out" "closed: sample-option-6" "the blank-label free-text answer did not close its call"
+  show=$(tasks_in "$home" show sample-option-6 --full)
+  assert_contains "$show" "Selected answer: Keep it off for now" \
+    "a blank label hid the free-text selected answer"
+  case "$show" in
+    *"Answer as shown to the captain:"*) fail "a blank label was recorded as displayed words: $show" ;;
+  esac
+
+  printf 'From chat:\nAnswer: Off until checks pass.\nBecause the gate is flaky.\n' > "$home/multi.txt"
+  run_captain "$home" answer sample-option-3 --decision-file "$home/multi.txt" >/dev/null \
+    || fail "answer refused a multi-line decision"
+  show=$(tasks_in "$home" show sample-option-3 --full)
+  case "$show" in
+    *"Selected answer: Off until checks pass."*"Because the gate is flaky."*)
+      fail "the selected-answer field carried a second line: $show" ;;
+  esac
+  assert_contains "$show" "Selected answer: Off until checks pass." \
+    "the multi-line decision did not expose its selected answer"
+
+  printf 'Answer: Off until checks pass.\nBecause the gate is flaky.\n' > "$home/first-line.txt"
+  run_captain "$home" answer sample-option-4 --decision-file "$home/first-line.txt" >/dev/null \
+    || fail "answer refused a decision whose first line is the answer marker"
+  show=$(tasks_in "$home" show sample-option-4 --full)
+  assert_contains "$show" "Selected answer: Off until checks pass." \
+    "a first-line answer marker did not expose its selected answer"
+
+  printf 'Answer as shown to the captain: Off until checks pass.\nAnswer: A\n' > "$home/first-line-label.txt"
+  run_captain "$home" answer sample-option-5 --decision-file "$home/first-line-label.txt" >/dev/null \
+    || fail "answer refused a decision whose first line is the displayed-answer marker"
+  show=$(tasks_in "$home" show sample-option-5 --full)
+  assert_contains "$show" "Selected answer: Off until checks pass." \
+    "a first-line displayed-answer marker lost priority to a later raw answer"
+  pass "option answers keep their displayed words and expose one selected-answer line"
 }
 
 # --release lifts the hold instead of closing, preserving the work item's own
@@ -968,6 +840,113 @@ EOF
   show=$(tasks_in "$home" show sample-widget --full)
   assert_contains "$show" "state: done" "a refused completed replay changed task state"
   pass "release frees held work with the captain's words recorded and the body preserved"
+}
+
+# A captain hold is released only in an attended session: the away posture
+# record and the away daemon flag each refuse --release, through `answer` and
+# the keyed-answer intake alike, before anything is written. No record and a
+# quiet record both release, and a closing answer is not gated by posture.
+test_release_is_attended_only() {
+  local home show out rc
+  home=$(make_home release-attended)
+  tasks_in "$home" add sample-widget "Ship the sample widget" --kind ship --repo sample >/dev/null \
+    || fail "could not create the held work item"
+  run_captain "$home" hold sample-widget --reason "captain go needed before shipping" >/dev/null \
+    || fail "could not hold the work item for the captain"
+  printf 'Not urgent; ship it as planned.\n' > "$home/go.txt"
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-afk-contract.sh" enter \
+    --words 'merge green work' >/dev/null 2>&1 || fail "away entry failed"
+
+  rc=0
+  run_captain "$home" answer sample-widget --decision-file "$home/go.txt" --release \
+    >/dev/null 2>"$home/away.err" || rc=$?
+  [ "$rc" -ne 0 ] || fail "answer --release succeeded while the away record exists"
+  assert_grep "attended session" "$home/away.err" \
+    "the away refusal did not name the attended-session requirement"
+  show=$(tasks_in "$home" show sample-widget --full)
+  assert_contains "$show" "held: yes" "the away refusal lifted the hold"
+  assert_not_contains "$show" "Resolution mode" "the away refusal wrote a resolution record"
+
+  out=$(printf 'sample-widget\tgo\t\trelease\n' \
+    | run_captain "$home" answers --source "away release fixture") \
+    && fail "the keyed-answer intake released held work while away"
+  assert_contains "$out" "refused: sample-widget" "the intake did not report the away refusal"
+  show=$(tasks_in "$home" show sample-widget --full)
+  assert_contains "$show" "held: yes" "the intake lifted the hold while away"
+
+  run_captain "$home" hold sample-question --title "Pick the widget colour" \
+    --reason "captain must pick the colour" --repo sample >/dev/null \
+    || fail "could not hold the question for the captain"
+  printf 'Blue.\n' > "$home/blue.txt"
+  run_captain "$home" answer sample-question --decision-file "$home/blue.txt" >/dev/null \
+    || fail "a closing answer was refused while away"
+  show=$(tasks_in "$home" show sample-question --full)
+  assert_contains "$show" "state: done" "a closing answer while away did not close the question"
+
+  rm -f "$home/state/.afk-contract"
+  printf 'away\n%s\n' "$(date +%s)" > "$home/state/.afk"
+  rc=0
+  run_captain "$home" answer sample-widget --decision-file "$home/go.txt" --release \
+    >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "answer --release succeeded while the away daemon flag exists"
+  show=$(tasks_in "$home" show sample-widget --full)
+  assert_contains "$show" "held: yes" "the daemon-flag refusal lifted the hold"
+
+  rm -f "$home/state/.afk"
+  run_captain "$home" answer sample-widget --decision-file "$home/go.txt" --release >/dev/null \
+    || fail "answer --release failed with no away record"
+  show=$(tasks_in "$home" show sample-widget --full)
+  assert_contains "$show" "held: no" "an attended release kept the hold"
+  assert_contains "$show" "Resolution mode: released" "an attended release recorded no release"
+
+  run_captain "$home" hold sample-widget --reason "second captain go needed" >/dev/null \
+    || fail "could not re-hold the released work item"
+  printf 'quiet\n%s\n' "$(date +%s)" > "$home/state/.afk"
+  FM_AFK_MODE=quiet FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    "$ROOT/bin/fm-afk-contract.sh" enter --words 'keep routine wakes off my main' >/dev/null 2>&1 \
+    || fail "quiet entry failed"
+  printf 'Still ship it.\n' > "$home/go-quiet.txt"
+  run_captain "$home" answer sample-widget --decision-file "$home/go-quiet.txt" --release >/dev/null \
+    || fail "answer --release failed in quiet mode"
+  show=$(tasks_in "$home" show sample-widget --full)
+  assert_contains "$show" "held: no" "a quiet-mode release kept the hold"
+  pass "a captain hold is released only in an attended session: away refuses, quiet and no record release"
+}
+
+# A release that waits behind another task action must recheck the away posture
+# once it holds the task control lock: the captain can enter away mode during
+# the wait, and the release then refuses with the hold still in place.
+test_release_rechecks_away_after_waiting_on_task_lock() {
+  local home show rc holder i
+  home=$(make_home release-race)
+  tasks_in "$home" add sample-widget "Ship the sample widget" --kind ship --repo sample >/dev/null \
+    || fail "could not create the held work item"
+  run_captain "$home" hold sample-widget --reason "captain go needed before shipping" >/dev/null \
+    || fail "could not hold the work item for the captain"
+  printf 'Ship it.\n' > "$home/go-race.txt"
+
+  bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$2" && : > "$3" && sleep 30' _ \
+    "$ROOT" "$home/state/.control-sample-widget.lock" "$home/control-held" &
+  holder=$!
+  for i in $(seq 1 100); do [ -e "$home/control-held" ] && break; sleep 0.1; done
+  [ -e "$home/control-held" ] || fail "the task control lock was not taken"
+
+  rc=0
+  run_captain "$home" answer sample-widget --decision-file "$home/go-race.txt" --release \
+    >/dev/null 2>"$home/race.err" &
+  local release_pid=$!
+  sleep 1
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-afk-contract.sh" enter \
+    --words 'merge green work' >/dev/null 2>&1 || fail "away entry failed"
+  kill "$holder" 2>/dev/null || true
+  pkill -P "$holder" 2>/dev/null || true
+  rm -rf "$home/state/.control-sample-widget.lock"
+  wait "$release_pid" || rc=$?
+  [ "$rc" -ne 0 ] || fail "a release that waited on the task lock lifted the hold after away entry"
+  assert_grep "attended session" "$home/race.err" "the late refusal did not name the attended-session requirement"
+  show=$(tasks_in "$home" show sample-widget --full)
+  assert_contains "$show" "held: yes" "the waiting release lifted the hold while the away record exists"
+  pass "a release waiting on the task lock rechecks the away posture under the lock"
 }
 
 # The hold-set stamp must be durable before the captain hold becomes visible.
@@ -1287,6 +1266,50 @@ EOF
   pass "resolved findings and decision-like prose do not create captain-held tasks"
 }
 
+test_completion_keeps_an_armed_pr_identity_last() {
+  local home id url=https://github.com/example/sample/pull/7
+  home=$(make_home armed-pr-completion)
+  id=sample-armed-review
+  mkdir -p "$home/data/$id"
+  tasks_in "$home" add "$id" "Review an armed sample change" --kind scout --repo sample --start >/dev/null
+  write_origin_meta "$home" "$id"
+  printf 'pr=%s\n' "$url" >> "$home/state/$id.meta"
+  printf 'done: review complete\n' > "$home/state/$id.status"
+  run_captain "$home" complete "$id" --none >/dev/null \
+    || fail "completion with an armed PR identity failed"
+  assert_grep "decisions_reviewed=1" "$home/state/$id.meta" "completion attestation missing"
+  bash -c '. "$1"; fm_pr_metadata_identity_parse "$2" && [ "$FM_PR_META_URL" = "$3" ]' _ \
+    "$ROOT/bin/fm-pr-lib.sh" "$home/state/$id.meta" "$url" \
+    || fail "completion broke the armed PR identity the merge poll authenticates:"$'\n'"$(cat "$home/state/$id.meta")"
+  pass "completion keeps an armed PR identity last in the task record"
+}
+
+test_completion_replaces_a_pair_recorded_after_pr() {
+  local home id=sample-legacy-review url=https://github.com/example/sample/pull/8 meta
+  home=$(make_home legacy-completion-after-pr)
+  mkdir -p "$home/data/$id"
+  tasks_in "$home" add "$id" "Review a legacy sample change" --kind scout --repo sample --start >/dev/null
+  write_origin_meta "$home" "$id"
+  for out in old-call new-call; do
+    run_captain "$home" hold "$out" --title "Call $out" --reason "Choose" --origin "$id" >/dev/null \
+      || fail "could not create $out"
+  done
+  meta="$home/state/$id.meta"
+  # The previous writer appended the completion pair after an armed pr= line.
+  printf 'pr=%s\ndecisions_reviewed=1\ndecision_keys=old-call\n' "$url" >> "$meta"
+  printf 'done: review complete\n' > "$home/state/$id.status"
+  run_captain "$home" complete "$id" new-call >/dev/null \
+    || fail "completion over a legacy record failed"
+  assert_equals "decision_keys=new-call,old-call" "$(grep '^decision_keys=' "$meta")" \
+    "completion kept a stale inventory alongside the new one"
+  assert_equals 1 "$(grep -c '^decisions_reviewed=' "$meta")" "completion duplicated the attestation"
+  run_captain "$home" verify "$id" >/dev/null || fail "the rewritten inventory did not verify"
+  bash -c '. "$1"; fm_pr_metadata_identity_parse "$2" && [ "$FM_PR_META_URL" = "$3" ]' _ \
+    "$ROOT/bin/fm-pr-lib.sh" "$meta" "$url" \
+    || fail "completion left a legacy pair after the armed PR identity:"$'\n'"$(cat "$meta")"
+  pass "completion replaces a completion pair recorded after pr= by the previous writer"
+}
+
 test_terminal_single_owner_status_decision_does_not_block_empty_inventory() {
   local home id open secondmate
   home=$(make_home stale-terminal-decision)
@@ -1416,6 +1439,26 @@ EOF
     --origin quoted-origin >/dev/null || fail "quoted-record hold failed"
   assert_grep 'needs-decision [key=captain-hold-quoted-record-call-1]: captain hold quoted-record-call: quoted record choice pending' \
     <(sed -E 's/ \[at=[0-9]+\]//' "$channel") "body prose was incorrectly counted as a resolution record"
+
+  run_captain "$mate" hold dated-call --title "Choose the dated release" \
+    --reason "dated choice pending" --repo sample --until 2099-01-01 >/dev/null \
+    || fail "dated mate hold failed"
+  assert_grep 'needs-decision [key=captain-hold-dated-call-1] [until=2099-01-01]: captain hold dated-call: dated choice pending' \
+    <(sed -E 's/ \[at=[0-9]+\]//' "$channel") "a dated hold did not publish its structured deferral date"
+  # Re-holding A -> B -> A keeps one key, and the parent fold reads that key's
+  # latest line, so the final A must reach the channel; an exact retry of the
+  # latest state stays suppressed.
+  run_captain "$mate" hold dated-call --reason "dated choice pending" --until 2099-02-01 >/dev/null \
+    || fail "re-dated mate hold failed"
+  run_captain "$mate" hold dated-call --reason "dated choice pending" --until 2099-01-01 >/dev/null \
+    || fail "restored-date mate hold failed"
+  assert_equals 'needs-decision [key=captain-hold-dated-call-1] [until=2099-01-01]: captain hold dated-call: dated choice pending' \
+    "$(grep -F 'captain-hold-dated-call-1' "$channel" | tail -n 1 | sed -E 's/ \[at=[0-9]+\]//')" \
+    "a hold restored to an earlier date did not reach the parent channel"
+  run_captain "$mate" hold dated-call --reason "dated choice pending" --until 2099-01-01 >/dev/null \
+    || fail "retried dated mate hold failed"
+  assert_equals 3 "$(grep -c 'captain-hold-dated-call-1' "$channel")" \
+    "an exact retry of the latest hold state duplicated the parent line: $(cat "$channel")"
 
   run_captain "$mate" hold mate-call --title "Choose the mate release" \
     --reason "release choice pending" --repo sample >/dev/null \
@@ -1555,6 +1598,7 @@ test_secondmate_reconcile_publishes_before_request_retirement() {
 test_bound_channel_answers_close_at_answer_time() {
   local home id sid artifact result out show rc
   home=$(make_home channel-answer-closure)
+  touch "$home/config/hold-answer-words"
   id=sample-eval-proposal
   mkdir -p "$home/data/$id"
   tasks_in "$home" add "$id" "Propose sample eval changes" --kind scout --repo sample --start >/dev/null \
@@ -1677,6 +1721,8 @@ SH
   assert_contains "$show" "state: done" "capturing the captain's answer left the membership call open"
   assert_contains "$show" "Resolution mode: answered" "the membership call did not record its close path"
   assert_contains "$show" "Answer: gold-only" "the closed call did not record the captain's actual answer"
+  assert_contains "$show" "Answer as shown to the captain: Membership: gold-only - captain detail" "the annotated normal answer lost its displayed meaning"
+  assert_contains "$show" "Selected answer: Membership: gold-only - captain detail" "the closed call did not expose its selected-answer field"
   assert_contains "$show" "captain detail" "the annotated normal answer lost the captain's note"
   show=$(tasks_in "$home" show sample-gated-work --full)
   assert_contains "$show" "state: queued" "the released work item did not stay queued"
@@ -1848,6 +1894,7 @@ test_normal_answers_retire_pending_reconcile_requests() {
 test_reconcile_closes_with_evidence_or_keeps_the_call_open() {
   local home show list rc out
   home=$(make_home reconcile-outcomes)
+  touch "$home/config/hold-answer-words"
   tasks_in "$home" add sample-moot-call "Captain call: ship 0.1.37?" --repo sample >/dev/null
   tasks_in "$home" add sample-active-call "Captain call: which admission order?" --repo sample >/dev/null
   tasks_in "$home" add sample-mode-call "Captain call: verify replay mode?" --repo sample >/dev/null
@@ -1905,6 +1952,7 @@ test_reconcile_closes_with_evidence_or_keeps_the_call_open() {
   assert_contains "$show" "0.1.38 was published" "the recorded evidence was lost"
   case "$show" in
     *"Captain decision:"*) fail "a reconciled close was recorded as the captain's own words" ;;
+    *"Selected answer:"*) fail "a reconciled close presented its evidence as the captain's selected answer" ;;
   esac
   set +e
   out=$(run_captain "$home" answer sample-moot-call --decision-file "$home/evidence.txt" 2>&1)
@@ -2372,13 +2420,16 @@ SH
   env PATH="$fb:$PATH" FM_ROOT_OVERRIDE="$home" FM_HOME="$home" \
     FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
     FM_SEND_LOG="$home/send.log" FM_SEND_SETTLE=0 \
-    "$ROOT/bin/fm-send.sh" "$id" --resolve-key sample-chat-followup "take the second option" >/dev/null 2>&1 \
+    "$ROOT/bin/fm-send.sh" "$id" --resolve-key sample-chat-followup "B" >/dev/null 2>&1 \
     || fail "an answer keyed by a task id was refused by the chat channel"
   show=$(tasks_in "$home" show sample-chat-followup --full)
   assert_contains "$show" "state: done" "a chat answer left the task-id call open"
   assert_contains "$show" "Resolution mode: answered" "the chat-answered call did not record its close path"
-  assert_contains "$show" "Answer: take the second option" "the chat-answered call lost the captain answer"
+  assert_contains "$show" "Answer: B" "the chat-answered call lost the captain answer"
   assert_contains "$show" "answer sent to $id" "the chat-answered call lost its channel provenance"
+  case "$show" in
+    *"Selected answer:"*) fail "default chat intake added an opt-in resolution field" ;;
+  esac
 
   : > "$home/send.log"
   set +e
@@ -2408,6 +2459,27 @@ SH
   fi
   run_captain "$home" verify "$id" >/dev/null \
     || fail "chat-answered calls did not satisfy the completion gate"
+  touch "$home/config/hold-answer-words"
+  run_captain "$home" hold sample-chat-opt-in --title "Choose the start state" \
+    --reason "A: Off until checks pass. B: On now." --repo sample >/dev/null \
+    || fail "could not register the opt-in chat call"
+  if env PATH="$fb:$PATH" FM_ROOT_OVERRIDE="$home" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_SEND_LOG="$home/send.log" FM_SEND_SETTLE=0 \
+    "$ROOT/bin/fm-send.sh" "$id" --resolve-key sample-chat-opt-in A \
+    > "$home/opt-in-chat.out" 2> "$home/opt-in-chat.err"; then
+    fail "opt-in chat intake closed a call with a bare option"
+  fi
+  assert_grep "could not be closed" "$home/opt-in-chat.err" "chat lost the failed-close diagnostic"
+  show=$(tasks_in "$home" show sample-chat-opt-in --full)
+  assert_contains "$show" "held: yes" "opt-in bare chat answer released the call"
+  env PATH="$fb:$PATH" FM_ROOT_OVERRIDE="$home" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_SEND_LOG="$home/send.log" FM_SEND_SETTLE=0 \
+    "$ROOT/bin/fm-send.sh" "$id" --resolve-key sample-chat-opt-in "A: Off until checks pass." >/dev/null 2>&1 \
+    || fail "opt-in chat intake refused the option words"
+  show=$(tasks_in "$home" show sample-chat-opt-in --full)
+  assert_contains "$show" "Selected answer: A: Off until checks pass." "chat lost the selected answer"
   pass "the chat channel feeds the same keyed-answer intake a captured review does"
 }
 
@@ -4805,138 +4877,7 @@ SH
   pass "marked hold reasons round-trip through public reads, fleet, startup, and return without changing other fields"
 }
 
-# Done retention moves an answered captain call into the Done archive, where
-# tasks-axi no longer shows it; the completion gate must still count the
-# archived answer as durable, and must still refuse an archived close that
-# carries no captain answer or an attested call found nowhere.
-test_archived_answered_hold_still_satisfies_the_gate() {
-  local home id archive
-  home=$(make_home archived-answer)
-  id=sample-archived-review
-  archive="$home/data/done-archive.md"
-  mkdir -p "$home/data/$id"
-  tasks_in "$home" add "$id" "Investigate the archived sample" --kind scout --repo sample --start >/dev/null \
-    || fail "could not create the archived-answer origin"
-  write_origin_meta "$home" "$id"
-  printf 'done: report complete\n' > "$home/state/$id.status"
-  printf '# Archived sample review\n\nOne captain choice remains.\n' > "$home/data/$id/report.md"
-  run_captain "$home" hold sample-archived-call --title "Choose the archived option" \
-    --reason "captain archived choice pending" --repo sample --origin "$id" >/dev/null \
-    || fail "could not register the captain-held task"
-  run_captain "$home" complete "$id" sample-archived-call >/dev/null \
-    || fail "completion failed before the answer"
-  printf 'Captain chose the archived option.\n' > "$home/archived-decision.txt"
-  run_captain "$home" answer sample-archived-call --decision-file "$home/archived-decision.txt" >/dev/null \
-    || fail "answer could not close the captain-held task"
-  run_captain "$home" verify "$id" >/dev/null \
-    || fail "the answered captain call did not verify before retention"
-
-  perl -0pi -e 's/done_keep = 10/done_keep = 0/' "$home/.tasks.toml"
-  tasks_in "$home" add sample-archived-trigger "Trigger Done retention" --kind ship --repo sample >/dev/null
-  tasks_in "$home" "done" sample-archived-trigger >/dev/null \
-    || fail "could not trigger Done retention"
-  assert_grep "sample-archived-call" "$archive" "Done retention did not archive the answered call"
-  if tasks_in "$home" show sample-archived-call >/dev/null 2>&1; then
-    fail "the archived call is still shown from the live backlog, so the fixture reproduces nothing"
-  fi
-
-  run_captain "$home" verify "$id" >/dev/null 2> "$home/archived-verify.err" \
-    || fail "verify refused an answered call Done retention archived: $(cat "$home/archived-verify.err")"
-  run_captain "$home" complete "$id" sample-archived-call >/dev/null 2> "$home/archived-complete.err" \
-    || fail "complete refused an answered call Done retention archived: $(cat "$home/archived-complete.err")"
-  run_teardown "$home" "$id" >/dev/null 2> "$home/archived-teardown.err" \
-    || fail "teardown refused a scout whose answered call was archived: $(cat "$home/archived-teardown.err")"
-
-  id=sample-archived-unanswered-review
-  mkdir -p "$home/data/$id"
-  tasks_in "$home" add "$id" "Investigate the unanswered sample" --kind scout --repo sample --start >/dev/null
-  write_origin_meta "$home" "$id"
-  printf 'done: report complete\n' > "$home/state/$id.status"
-  run_captain "$home" hold sample-archived-unanswered-call --title "Choose the unanswered option" \
-    --reason "captain unanswered choice pending" --repo sample --origin "$id" >/dev/null \
-    || fail "could not register the unanswered captain-held task"
-  run_captain "$home" complete "$id" sample-archived-unanswered-call >/dev/null \
-    || fail "completion failed for the unanswered hold"
-  tasks_in "$home" "done" sample-archived-unanswered-call >/dev/null \
-    || fail "could not close the unanswered hold out of band"
-  assert_grep "sample-archived-unanswered-call" "$archive" \
-    "Done retention did not archive the unanswered close"
-  if run_captain "$home" verify "$id" > "$home/unanswered-verify.out" 2> "$home/unanswered-verify.err"; then
-    fail "verify accepted an archived captain call closed with no recorded answer"
-  fi
-  if run_teardown "$home" "$id" > "$home/unanswered-teardown.out" 2> "$home/unanswered-teardown.err"; then
-    fail "teardown proceeded while an archived captain call had no recorded answer"
-  fi
-  assert_present "$home/state/$id.meta" "refused teardown removed investigation metadata"
-
-  printf 'decisions_reviewed=1\ndecision_keys=sample-never-held-call\n' >> "$home/state/$id.meta"
-  if run_captain "$home" verify "$id" > "$home/missing-verify.out" 2> "$home/missing-verify.err"; then
-    fail "verify accepted an attested captain call that exists nowhere"
-  fi
-  assert_grep "sample-never-held-call" "$home/missing-verify.err" \
-    "the refusal did not name the missing captain call"
-  pass "an answered captain call archived by Done retention still satisfies the completion gate"
-}
-
-# The archive location is not always beside the backlog: tasks-axi honours a
-# [markdown] archive set only in the user-level $HOME/.tasks-axi/config.toml, and
-# resolves a relative value against the backlog root. The completion gate must
-# resolve it the same way, or an answered call retention moved there reads as
-# absent and teardown is refused.
-test_archived_answer_in_a_user_configured_archive_satisfies_the_gate() {
-  local home axi_home archive id
-  home=$(make_home archived-answer-userconfig)
-  axi_home="$home/axi-home"
-  mkdir -p "$axi_home/.tasks-axi"
-  # Root config sets no archive, so the location comes only from the user config.
-  cat > "$home/.tasks.toml" <<'EOF'
-backend = "markdown"
-
-[markdown]
-path = "data/backlog.md"
-done_keep = 10
-EOF
-  cat > "$axi_home/.tasks-axi/config.toml" <<'EOF'
-[markdown]
-archive = "data/relocated-done-archive.md"
-EOF
-  archive="$home/data/relocated-done-archive.md"
-  id=sample-userconfig-review
-  mkdir -p "$home/data/$id"
-  HOME="$axi_home" tasks_in "$home" add "$id" "Investigate the user-config sample" --kind scout --repo sample --start >/dev/null \
-    || fail "could not create the user-config origin"
-  write_origin_meta "$home" "$id"
-  printf 'done: report complete\n' > "$home/state/$id.status"
-  printf '# User-config sample review\n\nOne captain choice remains.\n' > "$home/data/$id/report.md"
-  HOME="$axi_home" run_captain "$home" hold sample-userconfig-call --title "Choose the relocated option" \
-    --reason "captain relocated choice pending" --repo sample --origin "$id" >/dev/null \
-    || fail "could not register the captain-held task"
-  HOME="$axi_home" run_captain "$home" complete "$id" sample-userconfig-call >/dev/null \
-    || fail "completion failed before the answer"
-  printf 'Captain chose the relocated option.\n' > "$home/userconfig-decision.txt"
-  HOME="$axi_home" run_captain "$home" answer sample-userconfig-call --decision-file "$home/userconfig-decision.txt" >/dev/null \
-    || fail "answer could not close the captain-held task"
-
-  perl -0pi -e 's/done_keep = 10/done_keep = 0/' "$home/.tasks.toml"
-  HOME="$axi_home" tasks_in "$home" add sample-userconfig-trigger "Trigger Done retention" --kind ship --repo sample >/dev/null
-  HOME="$axi_home" tasks_in "$home" "done" sample-userconfig-trigger >/dev/null \
-    || fail "could not trigger Done retention"
-  assert_present "$archive" "Done retention did not write the user-configured archive"
-  assert_grep "sample-userconfig-call" "$archive" \
-    "Done retention did not archive the answered call to the user-configured location"
-  if HOME="$axi_home" tasks_in "$home" show sample-userconfig-call >/dev/null 2>&1; then
-    fail "the archived call is still shown from the live backlog, so the fixture reproduces nothing"
-  fi
-
-  HOME="$axi_home" run_captain "$home" verify "$id" >/dev/null 2> "$home/userconfig-verify.err" \
-    || fail "verify refused an answered call archived to the user-configured location: $(cat "$home/userconfig-verify.err")"
-  HOME="$axi_home" run_captain "$home" complete "$id" sample-userconfig-call >/dev/null 2> "$home/userconfig-complete.err" \
-    || fail "complete refused an answered call archived to the user-configured location: $(cat "$home/userconfig-complete.err")"
-  HOME="$axi_home" run_teardown "$home" "$id" >/dev/null 2> "$home/userconfig-teardown.err" \
-    || fail "teardown refused a scout whose answered call was archived to the user-configured location: $(cat "$home/userconfig-teardown.err")"
-  pass "an answered captain call archived to a user-configured location still satisfies the completion gate"
-}
-
+test_answer_words_are_opt_in
 test_hold_reason_round_trips_awkward_characters
 test_hold_origins_follow_backend_holds
 test_interrupted_origin_move_does_not_inherit_the_previous_answer
@@ -4945,17 +4886,20 @@ test_inventory_compares_backend_identities
 test_origin_is_never_its_own_inventory_entry
 test_complete_refuses_an_entry_held_for_another_origin
 test_uninventoried_report_decision_refuses_completion
-test_hold_decodes_a_bare_scalar_body_without_the_nonref_default
-test_retained_body_keeps_its_utf8_bytes
 test_completion_gate_attests_and_transfers
 test_answer_records_and_closes
+test_option_answers_keep_their_displayed_words
 test_release_frees_held_work
+test_release_is_attended_only
+test_release_rechecks_away_after_waiting_on_task_lock
 test_hold_stamp_precedes_hold_visibility
 test_interrupted_answer_preserves_hold_age
 test_deferral_leaves_captains_call_until_due
 test_out_of_band_close_is_recordable
 test_visual_review_uses_shared_completion_owner
 test_none_inventory_and_resolved_prose_do_not_create_holds
+test_completion_keeps_an_armed_pr_identity_last
+test_completion_replaces_a_pair_recorded_after_pr
 test_terminal_single_owner_status_decision_does_not_block_empty_inventory
 test_secondmate_hold_stays_in_authoritative_home
 test_secondmate_home_publishes_holds_and_answers
@@ -4972,25 +4916,6 @@ test_chat_channel_feeds_the_same_keyed_answer_intake
 test_origin_slug_validation_precedes_path_construction
 test_status_resolution_over_an_open_hold_is_signalled
 test_legitimate_holds_produce_no_divergence_signal
-test_teardown_never_closes_a_captain_held_task
-test_retained_row_artifacts_survive_captain_answers
-test_interrupted_cleanup_keeps_the_captain_call_recoverable
-test_answer_before_cleanup_replay_preserves_the_retained_report
-test_answer_before_cleanup_replay_notes_a_retained_gerrit_change
-test_unusable_pending_close_record_names_its_reason
-test_relocated_report_does_not_wedge_an_answer_before_replay
-test_teardown_retains_captain_calls_in_a_relocated_backlog
-test_teardown_retains_a_gerrit_captain_call_with_its_change_url
-test_merge_approval_releases_before_zero_done_retention
-test_pr_merge_entrypoint_refuses_a_captain_held_task
-test_local_merge_entrypoint_refuses_a_captain_held_task
-test_pr_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one
-test_local_merge_entrypoint_separates_an_unreadable_record_from_an_absent_one
-test_merge_entrypoints_validate_identity_and_state_before_locking
-test_merge_entrypoints_refuse_a_reused_task_incarnation
-test_merge_entrypoints_serialize_forced_teardown_before_task_reads
-test_released_merge_passes_the_entrypoint_and_lands
-test_teardown_refuses_a_ship_when_the_captain_hold_cannot_be_read
 test_verify_resolves_a_hold_migrated_to_beads_notes
 test_verify_resolves_a_hold_migrated_under_the_configured_prefix
 test_marker_noted_row_wins_over_a_prefix_namesake
@@ -4999,5 +4924,3 @@ test_verify_names_the_unresolvable_legacy_id_once
 test_verify_resolves_a_pre_collapse_key_through_its_derived_marker
 test_captain_hold_mutations_address_the_beads_backend
 test_hold_creates_a_captain_row_when_beads_requires_due_without_custom_type
-test_archived_answered_hold_still_satisfies_the_gate
-test_archived_answer_in_a_user_configured_archive_satisfies_the_gate

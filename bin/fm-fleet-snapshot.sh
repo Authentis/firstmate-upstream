@@ -92,10 +92,16 @@
 #     reconcile_inventory independently of projection trust.
 #     Actionable captain holds appear in decisions_open; every captain hold remains
 #     in the bounded queued inventory with its structured classification metadata.
+#     Generated captain-hold rows in decisions_open and queued carry the full
+#     question for presentation; their overview summary, reason, title, and
+#     hold_reason fields stay bounded.
 #     Before that queued bound is applied, non-captain-actionable rows are selected
 #     ahead of captain-actionable rows so separately projected live decisions cannot
 #     crowd Charted-Next-eligible work out of the summary. Each group is ordered by
 #     filed date newest first, with undated rows stable at the end.
+#     A queued title, blocked_reason, or hold_reason crosses untruncated (whitespace
+#     collapsed only), so the lavish board's Charted Next text survives the handoff
+#     whole; the summary byte cap alone bounds those fields.
 #     Structured-home input must declare the current home-summary and hold-classifier
 #     schemas; a live ledger or cached copy missing either declaration or declaring
 #     an unsupported version is unavailable even when it contains no captain holds.
@@ -215,15 +221,13 @@ esac
 # shellcheck source=bin/fm-backend.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-backend.sh"
+# The classifier also loads fm_run_timed; reuse that bounded-execution owner.
 # shellcheck source=bin/fm-classify-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-classify-lib.sh"
 # shellcheck source=bin/fm-ff-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-ff-lib.sh"  # validate_secondmate_home: shared seeded-home boundary checks
-# shellcheck source=bin/fm-timeout-lib.sh
-# shellcheck disable=SC1091
-. "$SCRIPT_DIR/fm-timeout-lib.sh"  # fm_run_timed: the shared hard bound
 # shellcheck source=bin/fm-landed-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-landed-lib.sh"  # FM_LANDED_JQ_DEFS: the shared landed selector
@@ -268,7 +272,11 @@ reported unreadable with the reason; collection never computes a summary in
 that home.
 Each local per-task current-state read is bounded by FM_SNAPSHOT_CREW_STATE_TIMEOUT
 (default 10 seconds); a read that hits the bound reports state unknown. Local task
-observations run concurrently, up to FM_SNAPSHOT_LOCAL_READ_CONCURRENCY (default 8).
+observations run in batches of up to FM_SNAPSHOT_LOCAL_READ_CONCURRENCY tasks
+(default 8), each task's status-history fold and row composition running in its
+own observation worker, and each batch waits for its slowest task before the next
+batch starts. That fold and the bounded current-state read both scan the task's
+whole status history, so collection time still grows with accumulated history.
 Remote secondmate endpoint liveness is not probed by this command.
 Terminal contradiction evidence uses
 FM_SNAPSHOT_TERMINAL_LINES, FM_SNAPSHOT_TERMINAL_BYTES, and
@@ -394,6 +402,7 @@ first_pr_url_in_file() {  # <file>
   grep -Eo 'https?://[^[:space:])"]+/pull/[0-9]+' "$1" 2>/dev/null | head -1
 }
 
+# Isolate this read-only projection from the fleet collector's shell state.
 backlog_json() (  # [<backlog-path>] - defaults to this home's $BACKLOG
   local backlog=${1:-$BACKLOG}
   if [ ! -f "$backlog" ]; then
@@ -665,15 +674,18 @@ snapshot_gone_terminal_line() {  # <meta> <id> <status-capture>
 
 prefetch_task_observations() {  # <meta> <id>
   local meta=$1 id=$2 remote_host current_file endpoint_file current_pid='' current_rc=0
-  local status_log status_capture report_path report_capture
+  local status_log status_capture report_path report_capture open_file
   local kind backend target endpoint_exists=null agent_alive=not_checked generation_current=1 last_line
   remote_host=$(meta_value "$meta" remote_host)
   current_file="$SNAPSHOT_TASK_DIR/$id.json"
   endpoint_file="$SNAPSHOT_TASK_DIR/$id.endpoint"
+  open_file="$SNAPSHOT_TASK_DIR/$id.open-decisions"
   status_log="$STATE/$id.status"
   status_capture="$SNAPSHOT_TASK_DIR/$id.status"
   report_path="$DATA/$id/report.md"
   report_capture="$SNAPSHOT_TASK_DIR/$id.report"
+  kind=$(meta_value "$meta" kind)
+  [ -n "$kind" ] || kind=ship
 
   snapshot_task_generation_is_current "$meta" "$id" || generation_current=0
   if [ "$generation_current" = 1 ]; then
@@ -701,7 +713,6 @@ prefetch_task_observations() {  # <meta> <id>
   elif [ "$generation_current" = 1 ]; then
     crew_state_json "$id" "$meta" "$status_capture" > "$current_file" &
     current_pid=$!
-    kind=$(meta_value "$meta" kind)
     backend=$(fm_backend_of_meta "$meta")
     target=$(fm_backend_target_of_meta "$meta")
     if [ -n "$target" ]; then
@@ -720,24 +731,35 @@ prefetch_task_observations() {  # <meta> <id>
     agent_alive=unknown
   fi
 
+  # The whole-stream open-decision fold costs time proportional to the task's
+  # status history, so it runs here while the bounded current-state read is
+  # still outstanding rather than after every read has finished.
+  status_open_decisions "$status_capture" "$kind" > "$open_file" || current_rc=1
   [ -z "$current_pid" ] || wait "$current_pid" || current_rc=1
   # All mutable observations must belong to the metadata generation captured in
   # the manifest. If teardown/relaunch raced any read, discard the whole sample.
   if ! snapshot_task_generation_is_current "$meta" "$id"; then
     rm -f -- "$status_capture" "$report_capture"
+    : > "$open_file" || current_rc=1
     jq -n '{state:"unknown",source:"none",detail:"task generation changed during snapshot",raw:""}' \
       > "$current_file" || current_rc=1
     endpoint_exists=null
     agent_alive=unknown
   fi
   printf 'endpoint_exists=%s\nagent_alive=%s\n' "$endpoint_exists" "$agent_alive" > "$endpoint_file" || current_rc=1
-  return "$current_rc"
+  [ "$current_rc" -eq 0 ] || return "$current_rc"
+  task_json_row "$meta" "$id" > "$SNAPSHOT_TASK_DIR/$id.row"
 }
 
-# Current-state and endpoint reads are independent observations. Start each
-# task's pair together so five local workers pay one slow no-mistakes response
-# window rather than five in series, while every command bound remains owned by
-# fm-timeout-lib.sh.
+# Each task's observations and row composition are independent of every other
+# task's. Start each task's current-state and endpoint reads together, fold its
+# status history while they run, and compose its row in the same worker. Workers
+# run in batches of up to FM_SNAPSHOT_LOCAL_READ_CONCURRENCY tasks and each batch
+# waits for its slowest task, so a fleet pays its slowest task once per batch
+# rather than every task's no-mistakes response window and status history in
+# series, while every command bound remains owned by fm-timeout-lib.sh. The fold
+# still scans each task's whole history, so a batch's cost grows with its longest
+# accumulated history.
 prefetch_task_current_states() {
   local meta captured_meta id active=0 index=0 rc=0
   local -a pids=()
@@ -788,16 +810,14 @@ prefetch_task_current_states() {
   fi
 }
 
-task_json_one() {  # <captured-meta> <output-file>
-  local meta original_meta id kind harness mode yolo project worktree home projects spawn_gen backend target status_log report_path
-  local remote_host remote_root current_file endpoint_file observation_line output_file branch
+# Compose one task row from the observations its own worker captured.
+task_json_row() {  # <captured-meta> <id>
+  local meta=$1 id=$2 original_meta kind harness mode yolo project worktree home projects spawn_gen branch backend target status_log report_path
+  local remote_host remote_root current_file endpoint_file observation_line
   local pr pr_source event_file current_json endpoint_exists agent_alive meta_json report_json worktree_json home_json
   local current_state current_source pending_decision blocked_event report_present=0 pr_from_status
   local open_decisions_tsv open_decisions_json
 
-  meta=$1
-  output_file=$2
-  id=$(basename "$meta" .meta)
   original_meta="$STATE/$id.meta"
   kind=$(meta_value "$meta" kind)
   [ -n "$kind" ] || kind=ship
@@ -848,7 +868,7 @@ task_json_one() {  # <captured-meta> <output-file>
     printf '%s' "$current_json" | jq -r '[.state // "", .source // ""] | @tsv'
   )
 
-  # Durable keyed open-decision set: fold the WHOLE status stream
+  # Durable keyed open-decision set: the worker folded the WHOLE status stream
   # (fm-classify-lib.sh's status_open_decisions) so a later unrelated event can
   # never mask a still-open captain decision. The set is derived purely from the
   # keyed fold - never from report bodies or decision-like prose - and then
@@ -865,7 +885,7 @@ task_json_one() {  # <captured-meta> <output-file>
   # never clear another concern's keyed decision. A parked/blocked state, or a
   # non-authoritative status-log/none read on a still-live task, keeps the fold's
   # open decision surfacing.
-  open_decisions_tsv=$(status_open_decisions "$status_log" "$kind")
+  open_decisions_tsv=$(<"$SNAPSHOT_TASK_DIR/$id.open-decisions") || return 1
   if [ "$kind" != secondmate ] && \
      { { { [ "$current_source" = run-step ] || [ "$current_source" = pane ]; } \
          && [ "$current_state" != parked ] && [ "$current_state" != blocked ]; } \
@@ -887,9 +907,7 @@ task_json_one() {  # <captured-meta> <output-file>
       endpoint_exists=*) endpoint_exists=${observation_line#*=} ;;
       agent_alive=*) agent_alive=${observation_line#*=} ;;
     esac
-  done < "$endpoint_file" || {
-    return 1
-  }
+  done < "$endpoint_file" || return 1
   [ -f "$report_path" ] && report_present=1 || report_present=0
   meta_json=$(path_present_json "$original_meta" "$meta")
   report_json=$(path_present_json "$DATA/$id/report.md" "$report_path")
@@ -985,44 +1003,18 @@ task_json_one() {  # <captured-meta> <output-file>
            steer:"bin/fm-send.sh fm-\($id) \u0027<instruction>\u0027",
            return_channel_note:null}
         end)
-    }' > "$output_file" || {
-    echo "fm-fleet-snapshot: task record for $id could not be built" >&2
-    return 1
-  }
+    }'
 }
 
-# Compose independent task rows within the same bounded local-read width.
-# The status fold and JSON subprocesses for a busy home must not add one full
-# per-task delay after current-state observations have already completed.
 task_json_lines() {
-  local meta row_file index=0 active=0 rc=0
-  local -a pids=() task_row_files=()
+  local index=0
+  local -a row_files=()
+  [ "$SNAPSHOT_TASK_META_COUNT" -gt 0 ] || { jq -n '[]'; return; }
   while [ "$index" -lt "$SNAPSHOT_TASK_META_COUNT" ]; do
-    meta=${SNAPSHOT_TASK_METAS[index]}
-    row_file="$SNAPSHOT_TASK_DIR/$index.row.json"
-    task_row_files[index]=$row_file
-    task_json_one "$meta" "$row_file" &
-    pids[active]=$!
-    active=$((active + 1))
+    row_files[index]="$SNAPSHOT_TASK_DIR/$(basename "${SNAPSHOT_TASK_METAS[index]}" .meta).row"
     index=$((index + 1))
-    if [ "$active" -ge "$FM_SNAPSHOT_LOCAL_READ_CONCURRENCY" ]; then
-      snapshot_wait_current_reads "${pids[@]}" || rc=1
-      pids=()
-      active=0
-    fi
   done
-  if [ "$active" -gt 0 ]; then
-    snapshot_wait_current_reads "${pids[@]}" || rc=1
-  fi
-  if [ "$rc" -ne 0 ]; then
-    snapshot_task_cleanup
-    return 1
-  fi
-  if [ "$SNAPSHOT_TASK_META_COUNT" -eq 0 ]; then
-    jq -n '[]'
-  else
-    jq -s 'sort_by(.id)' "${task_row_files[@]}"
-  fi
+  jq -s 'sort_by(.id)' "${row_files[@]}"
 }
 
 # Main-home current-inventory validity: same orphan / unstructured-current checks
@@ -1098,6 +1090,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
          | select(.captain_actionable == true)
          | {id,key:.id,verb:"captain-hold",summary:(.title | trunc(160)),
             reason:(.hold_reason | trunc(160)),
+             question:(.title + ": " + .hold_reason),
             hold_until:(.hold_until // null),
             hold_bucket:(.hold_bucket // null),
             hold_age_days:(.hold_age_days // null),source:"backlog"} ]) as $captain_holds_all
@@ -1204,12 +1197,13 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         active_children:$active_all[:$child_n],
         decisions_open:$decisions_all[:$decisions_n],
         holds:$holds_all[:$queued_n],
-        queued:([$queued_all[] | {id:(.id | trunc(120)),title:(.title | trunc(120)),
+        queued:([$queued_all[] | {id:(.id | trunc(120)),title:(.title | tostring | gsub("\\s+"; " ")),
+          question:(if .hold_kind == "captain" then (.title + ": " + .hold_reason) else null end),
           blocked_by:((.blocked_by // null) | if . == null then null else trunc(120) end),
           blocked_by_ids:((.blocked_by_ids // []) | map(trunc(120))),
           unresolved_blocker_ids:((.unresolved_blocker_ids // []) | map(trunc(120))),
-          blocked_reason:((.blocked_reason // null) | if . == null then null else trunc(160) end),
-          hold_reason:((.hold_reason // null) | if . == null then null else trunc(160) end),
+          blocked_reason:((.blocked_reason // null) | if . == null then null else tostring | gsub("\\s+"; " ") end),
+          hold_reason:((.hold_reason // null) | if . == null then null else tostring | gsub("\\s+"; " ") end),
           hold_kind:((.hold_kind // null) | if . == null then null else trunc(40) end),
           hold_until:((.hold_until // null) | if . == null then null else trunc(40) end),
           hold_bucket:(.hold_bucket // null),
