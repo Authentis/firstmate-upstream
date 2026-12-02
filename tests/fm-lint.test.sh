@@ -798,6 +798,7 @@ test_changed_mode_hides_cross_file_codes_that_ci_still_sees() {
   mkdir -p "$test_root/bin/backends" "$test_root/tests" "$test_root/.github/workflows"
   lint="$test_root/bin/fm-lint.sh"
   cp "$LINT" "$lint"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$test_root/bin/fm-timeout-lib.sh"
   cp "$ROOT/bin/fm-lint-workflows.sh" "$test_root/bin/"
   cp "$ROOT"/.github/workflows/* "$test_root/.github/workflows/"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$test_root/bin/backends/noop.sh"
@@ -1154,6 +1155,7 @@ test_rejects_direct_beads_cli_invocations() {
   mkdir -p "$tmp/repo/bin/backends" "$tmp/repo/tests"
   lint_copy="$tmp/repo/bin/fm-lint.sh"
   cp "$LINT" "$lint_copy"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$tmp/repo/bin/fm-timeout-lib.sh"
   cat > "$tmp/repo/bin/fm-lint-workflows.sh" <<'SH'
 #!/usr/bin/env bash
 exit 0
@@ -1206,6 +1208,7 @@ test_rejects_direct_beads_cli_in_explicit_core_path() {
   lint_copy="$tmp/repo/bin/fm-lint.sh"
   target="$tmp/repo/bin/direct-beads.sh"
   cp "$LINT" "$lint_copy"
+  cp "$ROOT/bin/fm-timeout-lib.sh" "$tmp/repo/bin/fm-timeout-lib.sh"
   printf '#!/usr/bin/env bash\nbd close fm-example\n' > "$target"
   chmod +x "$lint_copy"
   fm_lint_stub_shellcheck "$fakebin" "$log"
@@ -1497,9 +1500,11 @@ test_root_memory_limit_reports_a_named_death() {
   printf '#!/usr/bin/env bash\nexit 0\n' > "$ok"
 
   # Control: with no memory limit the same allocator succeeds, so a memory
-  # death below can only come from the enforced cap.
+  # death below can only come from the enforced cap. The explicit opt-out
+  # keeps this control unbounded on every platform, including Linux where
+  # the default is now bounded.
   rc=0
-  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 \
     FM_TEST_STUB_LOG="$stub_log" \
     "$LINT" --telemetry "$tmp/control.tsv" "$ok" "$hoarder" 2>&1) || rc=$?
   [ "$rc" -eq 0 ] || fail "the allocator failed without any memory limit"$'\n'"$out"
@@ -1724,7 +1729,7 @@ test_memory_evidence_outranks_findings_and_signal_reasons() {
       out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=1 \
         "$LINT" --telemetry "$tmp/lint.$bounded.tsv" "${roots[@]}" 2>&1) || rc=$?
     else
-      out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+      out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 \
         "$LINT" --telemetry "$tmp/lint.$bounded.tsv" "${roots[@]}" 2>&1) || rc=$?
     fi
     [ "$rc" -ne 0 ] || fail "memory deaths unexpectedly passed (bounded=$bounded)"
@@ -1834,6 +1839,74 @@ test_require_bounds_refuses_when_enforcement_is_missing() {
   pass "FM_LINT_REQUIRE_BOUNDS refuses missing enforcement and proceeds when enforceable"
 }
 
+test_default_bounds_follow_the_host_platform() {
+  local tmp fakebin stub_log fixture out rc host lone_dir
+  tmp=$(fm_test_tmproot fm-lint-default-bounds)
+  fakebin=$(fm_fakebin "$tmp")
+  fm_lint_stub_shellcheck "$fakebin" "$tmp/stub.log"
+  stub_log="$tmp/stub.log"
+  fixture="$tmp/clean.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$fixture"
+  host=$(uname -s)
+
+  # With no explicit setting, Linux lints bounded and other hosts lint
+  # unbounded (macOS cannot enforce the address-space limit at all).
+  case "$host" in
+    Linux)
+      if ! fm_lint_bounds_supported; then
+        rc=0
+        out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+          env -u FM_LINT_REQUIRE_BOUNDS \
+          "$LINT" --telemetry "$tmp/default.tsv" "$fixture" 2>&1) || rc=$?
+        [ "$rc" -eq 2 ] || fail "a Linux default run did not try to enforce bounds"$'\n'"$out"
+        assert_contains "$out" "refusing to lint uncapped" "the unenforceable default did not explain itself"
+      else
+        rc=0
+        out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+          env -u FM_LINT_REQUIRE_BOUNDS \
+          "$LINT" --telemetry "$tmp/default.tsv" "$fixture" 2>&1) || rc=$?
+        [ "$rc" -eq 0 ] || fail "the Linux default run did not lint bounded"$'\n'"$out"
+        grep -q $'^meta\tbounds_enforced\t1$' "$tmp/default.roots.tsv" \
+          || fail "Linux did not default to enforced bounds"
+      fi
+      ;;
+    *)
+      rc=0
+      out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+        env -u FM_LINT_REQUIRE_BOUNDS \
+        "$LINT" --telemetry "$tmp/default.tsv" "$fixture" 2>&1) || rc=$?
+      [ "$rc" -eq 0 ] || fail "the $host default run did not lint"$'\n'"$out"
+      grep -q $'^meta\tbounds_enforced\t0$' "$tmp/default.roots.tsv" \
+        || fail "$host did not keep the historical unbounded default"
+      ;;
+  esac
+
+  # An explicit FM_LINT_REQUIRE_BOUNDS=0 opts out on every platform: even a
+  # copy without its watchdog library beside it proceeds instead of refusing.
+  lone_dir="$tmp/lone"
+  mkdir -p "$lone_dir"
+  cp "$LINT" "$lone_dir/fm-lint.sh"
+  chmod +x "$lone_dir/fm-lint.sh"
+  : > "$stub_log"
+  rc=0
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 \
+    "$lone_dir/fm-lint.sh" "$fixture" 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "the explicit opt-out did not lint unbounded"$'\n'"$out"
+  [ -s "$stub_log" ] || fail "the explicit opt-out never invoked ShellCheck"
+
+  # A Darwin platform with no explicit setting keeps the historical default
+  # off: the same watchdog-less copy proceeds unbounded instead of refusing.
+  fm_install_stub_uname "$fakebin"
+  : > "$stub_log"
+  rc=0
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_TEST_UNAME_S=Darwin \
+    env -u FM_LINT_REQUIRE_BOUNDS \
+    "$lone_dir/fm-lint.sh" "$fixture" 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "a Darwin default run refused without enforcement"$'\n'"$out"
+  [ -s "$stub_log" ] || fail "a Darwin default run never invoked ShellCheck"
+  pass "Linux defaults to bounded lint, other hosts default to unbounded, and =0 opts out"
+}
+
 test_pinned_shellcheck_memory_limit() {
   if ! pinned_ready; then
     pass "SKIP (ShellCheck $REQUIRED not resolved): pinned memory-envelope check"
@@ -1934,10 +2007,12 @@ test_roots_sidecar_records_per_root_lifecycle() {
   printf '#!/usr/bin/env bash\nexit 0\n' > "$beta"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$gamma"
 
+  # The explicit opt-out keeps this run unbounded on every platform,
+  # including Linux where the default is now bounded.
   rc=0
-  out=$(PATH="$fakebin:$PATH" FM_TEST_STUB_LOG="$stub_log" \
+  out=$(PATH="$fakebin:$PATH" FM_LINT_REQUIRE_BOUNDS=0 FM_TEST_STUB_LOG="$stub_log" \
     "$LINT" --telemetry "$telemetry" "$alpha" "$beta" "$gamma" 2>&1) || rc=$?
-  [ "$rc" -eq 0 ] || fail "a clean bounded run failed"$'\n'"$out"
+  [ "$rc" -eq 0 ] || fail "a clean unbounded run failed"$'\n'"$out"
   [ -f "$roots_log" ] || fail "the run wrote no per-root sidecar beside telemetry"
   grep -q $'^format\tfm-lint-roots-v1$' "$roots_log" \
     || fail "the sidecar is missing its format header"
@@ -2056,6 +2131,7 @@ test_memory_fallback_spends_only_the_remaining_root_deadline
 test_memory_evidence_outranks_findings_and_signal_reasons
 test_source_excerpt_with_oom_text_stays_findings
 test_require_bounds_refuses_when_enforcement_is_missing
+test_default_bounds_follow_the_host_platform
 test_pinned_shellcheck_memory_limit
 test_sidecar_result_exit_reflects_final_status
 test_roots_sidecar_records_per_root_lifecycle

@@ -55,7 +55,7 @@
 # workflow lint and backend-purity checks, keeping either invocation
 # independently useful.
 #
-# With FM_LINT_REQUIRE_BOUNDS=1, which CI sets, every per-root ShellCheck
+# With FM_LINT_REQUIRE_BOUNDS=1, which CI sets and Linux defaults to, every per-root ShellCheck
 # process runs under an enforced envelope: a wall deadline
 # (FM_LINT_ROOT_SECONDS, default 1200), a terminate-then-kill cleanup grace
 # (FM_LINT_ROOT_GRACE, default 5), and a per-process address-space limit
@@ -67,10 +67,10 @@
 # removes the owned process group. Bounds mode proves the watchdog can
 # actually bound a probe command and that the host accepts the memory limit
 # BEFORE any root starts; when either check fails the run refuses with a
-# named error, so a required-bounds run never lints uncapped. Without
-# FM_LINT_REQUIRE_BOUNDS (a local developer lint, where hosts like macOS
-# cannot apply the address-space limit at all) each root still runs in its
-# own ShellCheck process with identical diagnostics, just unbounded.
+# named error, so a required-bounds run never lints uncapped. Without bounds
+# (explicit FM_LINT_REQUIRE_BOUNDS=0 on Linux, or the default on hosts like
+# macOS, which cannot apply the address-space limit at all) each root still
+# runs in its own ShellCheck process with identical diagnostics, just unbounded.
 #
 # If a source-following root exits with a memory failure, it is retried once
 # without --external-sources under the same memory limit and only the time
@@ -950,10 +950,13 @@ if [ -n "$TELEMETRY" ]; then
   }
 fi
 
-# Per-root bounded-execution envelope. Under FM_LINT_REQUIRE_BOUNDS=1 the
+# Per-root bounded-execution envelope. On Linux the bounds default to on and
+# only an explicit FM_LINT_REQUIRE_BOUNDS=0 opts out; elsewhere they require
+# an explicit FM_LINT_REQUIRE_BOUNDS=1. Under FM_LINT_REQUIRE_BOUNDS=1 the
 # watchdog is probed and the host's acceptance of ulimit -v is checked before
 # any root starts; failed checks refuse with a named error. A required-bounds run
-# never lints uncapped. Without it each root still runs alone in its own
+# never lints uncapped. Without it (explicit FM_LINT_REQUIRE_BOUNDS=0 on Linux,
+# or the default on hosts like macOS) each root still runs alone in its own
 # ShellCheck process, unbounded, for local developer lint.
 ROOT_SECONDS=${FM_LINT_ROOT_SECONDS:-1200}
 ROOT_GRACE=${FM_LINT_ROOT_GRACE:-5}
@@ -987,7 +990,15 @@ for bound_pair in \
 done
 
 BOUND_MECH=none
-if [ "${FM_LINT_REQUIRE_BOUNDS:-0}" = 1 ]; then
+# On Linux the bounded envelope defaults to on, so a bare local lint cannot
+# take the host down; FM_LINT_REQUIRE_BOUNDS=0 stays an explicit opt-out.
+# Other hosts (macOS cannot enforce the address-space limit at all) keep the
+# historical default off and opt in with FM_LINT_REQUIRE_BOUNDS=1.
+FM_LINT_REQUIRE_BOUNDS_DEFAULT=0
+case "$(uname -s 2>/dev/null)" in
+  Linux) FM_LINT_REQUIRE_BOUNDS_DEFAULT=1 ;;
+esac
+if [ "${FM_LINT_REQUIRE_BOUNDS:-$FM_LINT_REQUIRE_BOUNDS_DEFAULT}" = 1 ]; then
   bounds_problems=()
   if declare -F fm_exec_timed >/dev/null 2>&1; then
     # perl is mandatory above, so fm_exec_timed always takes its perl watchdog.
