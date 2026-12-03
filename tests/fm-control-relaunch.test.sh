@@ -309,12 +309,17 @@ run_control() {  # <case-dir> <args...>
   # A claude spawn pre-registers workspace trust in the launching user's own
   # store (bin/fm-claude-trust.sh), and a relaunch reaches it through fm-control.sh, so this runs against a throwaway HOME;
   # without it this suite would write the developer's real ~/.claude.json.
-  mkdir -p "$dir/user-home"
+  # A relaunch onto claude under an explicit FM_SPAWN_CLAUDE_ROLE records the
+  # override in the home log, so the fixture home needs the log dir a real
+  # home always has. Every control relaunch here runs as an explicit
+  # reviewer for the same standing-order reason as run_spawn above.
+  mkdir -p "$dir/user-home" "$dir/home/log"
   env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH \
     -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
     PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
     HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' \
     FM_SPAWN_NO_GUARD=1 GROK_HOME="$dir/grokhome" \
+    FM_SPAWN_CLAUDE_ROLE=reviewer \
     FM_TEST_PI_FIRST_CALL_FAKE="$ROOT/tests/assets/pi-first-call-fake.mjs" \
     FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 FM_CONTROL_LAUNCH_WAIT=0.05 \
     FM_REAL_GIT="${FM_REAL_GIT:-}" FM_FAKE_GIT_FAILURE="${FM_FAKE_GIT_FAILURE:-}" \
@@ -332,12 +337,19 @@ run_spawn() {  # <case-dir> <args...>
   # A claude spawn pre-registers workspace trust in the launching user's own
   # store (bin/fm-claude-trust.sh), so it runs against a throwaway HOME;
   # without it this suite would write the developer's real ~/.claude.json.
-  mkdir -p "$dir/user-home"
+  # Every claude launch here runs as an explicit reviewer: the standing order
+  # bars claude for implementation (bin/fm-spawn.sh's claude-writer-refusal),
+  # so without a named role no fixture relaunch onto claude could proceed
+  # past arg validation to the behavior under test. A launch under a role
+  # records the override in the home log, so the fixture home needs the log
+  # dir a real home always has.
+  mkdir -p "$dir/user-home" "$dir/home/log"
   env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH \
     -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
     PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
     HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' \
     FM_SPAWN_NO_GUARD=1 GROK_HOME="$dir/grokhome" \
+    FM_SPAWN_CLAUDE_ROLE=reviewer \
     "$SPAWN" "$@" 2>&1
 }
 
@@ -489,6 +501,8 @@ SH
   [ "$(cat "$dir/fake/claude-env" 2>/dev/null)" = "child=unset" ] \
     || fail "the relaunched claude must not inherit CLAUDE_CODE_CHILD_SESSION, got: $(cat "$dir/fake/claude-env" 2>/dev/null)"
   pass "fm-control relaunch: a claude replacement launches without the child-session marker"
+}
+
 # A lane relaunched after its PR was recorded keeps that PR as its record's
 # tail, so the armed merge poll still validates against it.
 test_relaunch_keeps_a_recorded_pr_valid_for_the_merge_poll() {

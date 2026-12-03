@@ -49,7 +49,11 @@
 #   5. read-once contract - the do-not-re-read contract covering every source
 #                       represented by the two digests below.
 #   6. fleet digest   - a compact data/backlog.md identity/metadata listing,
-#                       every state/*.meta, a bounded state/*.status tail,
+#                       one line per state/*.meta lane (id, kind, mode,
+#                       endpoint and its liveness, last status line, and
+#                       any of those fields its record is missing; the
+#                       raw record stays in state/<id>.meta), a bounded
+#                       tail of each orphan state/*.status,
 #                       the away posture (state/.afk-contract and the legacy
 #                       state/.afk daemon flag), and a cheap per-task
 #                       endpoint-liveness read, each bounded and crash-
@@ -153,7 +157,7 @@
 #     ellipsis. The record itself is untouched; the full row is
 #     data/backlog.md or `bin/fm-tasks-axi.sh show <id> --full`.
 #   - Only the plain queued (dispatchable-now) listing is bounded, by
-#     FM_SESSION_START_QUEUED_LIMIT, default 20. Anything it omits is disclosed
+#     FM_SESSION_START_QUEUED_LIMIT, default 3. Anything it omits is disclosed
 #     with an exact remainder count and the command that shows the rest, so a
 #     deep queue costs a counter rather than kilobytes.
 #     (This replaces FM_SESSION_START_BACKLOG_LIMIT, which bounded the whole
@@ -161,7 +165,7 @@
 # When compatible tasks-axi is selected and available, the shared tasks-axi
 # backend probe remains the compatibility owner and this script asks
 # `tasks-axi list` for the compact identity fields plus blocked_by, hold_kind,
-# and hold_reason, never body. The groups are the tool's own filters
+# hold_reason, and hold_until, never body. The groups are the tool's own filters
 # (`--state in_flight`, `--state held`, `--state queued --blocked`, and
 # `tasks-axi ready`), so this script never reimplements task state; the groups
 # can overlap, because an in-flight item that is also held appears under both.
@@ -175,10 +179,13 @@
 # compatible tasks-axi is available, or `data/backlog.md` when the file body is
 # truly needed.
 #
-# STATUS TAILS: FM_SESSION_START_STATUS_TAIL bounds how many lines each task's
-# tail prints, and bin/fm-line-cap-lib.sh bounds how long each of those lines
-# may be. Both bounds are safe because the section prints every task's full
-# status log path, and AGENTS.md section 8 treats a status line as a wake EVENT
+# STATUS LINES: a lane under way prints only its last status event (the line
+# bin/fm-classify-lib.sh reads past blanks and continuation prose), and an
+# orphan status log prints one `--- id ---` line with its last event;
+# bin/fm-line-cap-lib.sh bounds how long each of those lines may be (60 for the
+# event, 220 for the line). These bounds are safe because the digest names
+# every task's full status log path (once in the lane heading, per log for
+# orphans), and AGENTS.md section 8 treats a status line as a wake EVENT
 # rather than current state - bin/fm-crew-state.sh owns current state.
 #
 # CONTEXT RE-EMIT STATE SUMMARY: a locked --reemit replaces the FLEET STATE
@@ -519,6 +526,8 @@ PRIMARY_HARNESS=$("$SCRIPT_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
 . "$SCRIPT_DIR/fm-trace-context-lib.sh"
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-classify-lib.sh
+. "$SCRIPT_DIR/fm-classify-lib.sh"
 # shellcheck source=bin/fm-line-cap-lib.sh
 . "$SCRIPT_DIR/fm-line-cap-lib.sh"
 # shellcheck source=bin/fm-hold-reason-lib.sh
@@ -554,12 +563,12 @@ REEMIT_STATE_BYTES=${FM_SESSION_START_REEMIT_STATE_BYTES:-3500}
 case "$REEMIT_STATE_BYTES" in ''|*[!0-9]*) REEMIT_STATE_BYTES=3500 ;; esac
 [ "$REEMIT_STATE_BYTES" -gt 0 ] 2>/dev/null || REEMIT_STATE_BYTES=3500
 # One per-task endpoint read may never outlive this bound: a hung backend CLI
-# becomes that task's endpoint: error line instead of the digest's whole
+# becomes that lane's endpoint: error field instead of the digest's whole
 # runtime budget.
 ENDPOINT_TIMEOUT=${FM_SESSION_START_ENDPOINT_TIMEOUT:-10}
 case "$ENDPOINT_TIMEOUT" in ''|*[!0-9]*) ENDPOINT_TIMEOUT=10 ;; esac
 [ "$ENDPOINT_TIMEOUT" -gt 0 ] 2>/dev/null || ENDPOINT_TIMEOUT=10
-BACKLOG_FIELDS=blocked_by,hold_kind,hold_reason
+BACKLOG_FIELDS=blocked_by,hold_kind,hold_reason,hold_until
 BACKLOG_REASON_CHARS=100
 
 RULE='================================================================================'
@@ -850,20 +859,6 @@ print_backlog_compact() {
   fi
 }
 
-print_status_tail() {
-  local status=$1 line
-  [ "$REEMIT" -eq 0 ] || return 0
-  printf 'status tail (last %s line(s), each capped at %s characters, wake-EVENT history, not current state; full log: %s):\n' \
-    "$STATUS_TAIL" "$FM_LINE_CAP_DEFAULT" "$status"
-  # A crewmate writes its own status lines, so their length is unbounded: one
-  # observed line ran 865 characters. Cap each one the way the wake digest's
-  # OPEN DECISIONS section does; the lede carries the state word and the key,
-  # and the full log path above reaches the rest.
-  while IFS= read -r line || [ -n "$line" ]; do
-    fm_cap_line "$line"
-  done < <(tail -n "$STATUS_TAIL" "$status")
-}
-
 # endpoint_verdict <meta> <id>: one bounded endpoint-liveness read, shared by
 # the full record dump and the re-emit state summary. Sets ENDPOINT_VERDICT
 # (alive, dead, error, or unknown when no window is recorded), ENDPOINT_BACKEND,
@@ -891,20 +886,9 @@ endpoint_verdict() {
   fi
 }
 
-endpoint_verdict_line() {  # the record dump's endpoint line for the last endpoint_verdict
-  case "$ENDPOINT_VERDICT" in
-    unknown) printf 'endpoint: unknown (no window recorded)\n' ;;
-    error)
-      printf 'endpoint: error (backend=%s window=%s - the endpoint read died or hit its %ss bound; the digest continued past it)\n' \
-        "$ENDPOINT_BACKEND" "$ENDPOINT_WINDOW" "$ENDPOINT_TIMEOUT"
-      ;;
-    *) printf 'endpoint: %s (backend=%s window=%s)\n' "$ENDPOINT_VERDICT" "$ENDPOINT_BACKEND" "$ENDPOINT_WINDOW" ;;
-  esac
-}
-
 # print_fleet_records_full: the startup record dump - the compact backlog
-# listing, every state/*.meta with its endpoint line and status tail, and the
-# orphan status logs.
+# listing, one line per state/*.meta lane (endpoint and last status event), and
+# the orphan status logs.
 print_fleet_records_full() {
   local meta id kind mode yolo branch worktree project status latest endpoint_detail total=0 shown=0
   print_backlog_compact "$DATA/backlog.md" "data/backlog.md"

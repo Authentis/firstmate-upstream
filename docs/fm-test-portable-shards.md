@@ -14,14 +14,17 @@ The committed table records the slowest successful `duration_ms` per `tests/*.te
 Failed or cancelled scripts are ignored, so a timeout does not become a packing weight.
 Observed maxima provide conservative packing weights, not an upper bound on future durations.
 A passing coverage guard does not establish a healthy job duration; refresh the table from uploaded timing artifacts when a member grows or the lane gains scripts.
+Serial scripts added after that refresh carry the duration their first completed Ubuntu run measured, from [Authentis/firstmate-upstream run 39967337279](https://github.com/Authentis/firstmate-upstream/actions/runs/39967337279), instead of the unmeasured default.
 
 The native-Windows-only `tests/fm-pi-windows-shell-invocation.test.sh` retains a separate measurement and is skipped by the portable CI shards.
 Measure that script through the focused Git Bash runner rather than a portable skip.
 
-`tests/fm-supervision-host.test.sh` runs alone in its own portable serial shard.
-Its wait-bound cases took 1030 s and 1620 s on two hosted runs of the same head, so its older 789123 ms hint let the planner stack about 150 s of other scripts behind it until the 30-minute job limit cancelled the lane.
-Its hint is therefore the lane's 1200000 ms packing budget rather than a measured maximum: that weight exceeds every other shard's load, so the longest-processing-time planner never places another script beside it, and `tests/fm-test-run.test.sh` requires the isolation.
-Do not lower the hint toward a measured sample without keeping the script alone, and do not use the job timeout to absorb its variance.
+`tests/fm-supervision-host.test.sh` and `tests/fm-supervision-host-lifecycle.test.sh` are the 2026-10-30 split of one suite that outgrew its shard.
+The unsplit file measured 1067 s on green main run 40233975873, 1346 s, 1467 s, and 1491 s on green PR runs 40890707398, 40862080581, and 40947419730, then exceeded the 30-minute job cap on main runs 40869150764, 40947233848, and 40960036475 and on PR 38 (run 41007701460), with no single hanging test: all 72 completed cases passed and the per-case slowdown was uniform.
+Its hints are therefore the green-run per-half measurements scaled by the slowest observed file-level variance (1.4x): 810000 ms for the routing and handoff half, 620000 ms for the latch, park, and ownership half.
+`tests/fm-test-run.test.sh` requires the halves to pack into different shards; reuniting them would rebuild the cancelled lane.
+Refresh both hints from the post-split CI timing artifacts.
+Do not use the job timeout to absorb the variance.
 The native-Windows-only `tests/fm-pi-windows-shell-invocation.test.sh` retains its separate 5121 ms measurement from 2026-09-06T21:02Z instead of a portable capability skip.
 The 2026-10-07 polytoken adapter tests carry provisional local measurements instead - 21090 ms for `tests/fm-polytoken-harness.test.sh` and the 103 ms live-guard skip for `tests/fm-polytoken-signals-live-e2e.test.sh`, both measured on the adapter-verification macOS host - until the next CI refresh replaces them with Ubuntu measurements, because they postdate the 2026-09-30 baseline.
 The 2026-10-23 `tests/fm-approval-failover.test.sh` serial hint is a provisional local measurement of 5410 ms, the slowest of five local `bin/fm-test-run.sh` samples (4991-5410 ms), until the next CI refresh replaces it with an Ubuntu timing-artifact maximum.

@@ -1687,6 +1687,29 @@ A provider error or an unconfirmed response refuses launch, and watcher recovery
 For a separate account choice for one local secondmate, see [per-secondmate account pins](#per-secondmate-account-pins).
 The regression coverage is in [`fm-secondmate-harness.test.sh`](../tests/fm-secondmate-harness.test.sh), [`fm-control-relaunch.test.sh`](../tests/fm-control-relaunch.test.sh), and [`fm-secondmate-restart.test.sh`](../tests/fm-secondmate-restart.test.sh).
 
+### Quota failover chain
+
+`config/secondmate-quota-chain` is the primary's local, gitignored, optional fallback chain for a live secondmate whose provider pool is exhausted.
+Each line has the keyed pin shape `<id> <harness> <model> <effort>`, and the lines for one id, in file order, are that mate's chain with the first line as its normal link.
+Blank lines and lines starting with `#` are ignored.
+A malformed line stops failover for that id only, rather than being selected around, and is reported once as a check wake; other mates are unaffected.
+A mate with fewer than two links has no failover and its pane is never read.
+A link that a secondmate relaunch would refuse - a harness not verified to run a secondmate, or a model or effort that harness cannot take - is never pinned; the failover is reported once as not completed and retried each window.
+When a live mate's newest pane output keeps showing new provider quota errors past the failover window, the watcher rewrites that mate's keyed pin in `config/secondmate-harness` to the next link and restarts it persist-first; the same error wording printed again every turn under varying input counts, while one error line that sits unchanged, has only a spinner, status, or transient line changing below it, or scrolls upward never counts as sustained.
+What the recurrence check provably catches is a new error printed in place of a spinner or status line of the same height, more signature lines under an unchanged window, and a wedge whose scrolling output above the error is not periodic, including the same error wording every turn under varying input.
+These recurrence semantics are final, with three known limitations that are one aliasing class of line snapshots.
+A strictly periodic wedge - the same input every turn (for example only the fixed steering doorbell), a byte-identical error reply, and a constant footer - whose captures always land in the same phase of a turn shifts the 12-line window by exactly whole periods, so consecutive captures are identical and the error never counts as recurring.
+A periodic wedge whose captures alternate between a spinner phase and an error phase of different heights reads like a transient line clearing below a static error, so it never counts as recurring either.
+A static error line whose scrollback above it is itself perfectly periodic reads as an unmoved window, so a line below it clearing counts as a recurrence; one recurrence stays set for the episode, so that alone can fail a healthy mate over once the failover window passes.
+Line snapshots cannot distinguish these cases from their opposites.
+A local mate in this wedge never consumes its inbox, so the watcher's secondmate wake-loop stall check and the steering doorbell's re-ring escalation still surface it.
+Neither covers a remote mate: the watcher skips `remote_host` metas for the wake-loop stall check and the remote steer leg has no watcher ladder, so a remote mate in this wedge has only pending-reply recovery escalation for sends that expect a reply, operator-side liveness and context alarms outside this home, and periodic supervision review.
+The planned follow-up is real window-shift detection - a turn-counted or cursor/history-position signal on both the local and remote capture paths - which covers every case in this class.
+After its quota stays clear for the reset period it is moved back to the first link through the persist-gated restart.
+A mate still wedged on its last link is reported once and moved back to the first link once that link's reset period has passed since it left it.
+The detection signatures, durable window record, timing knobs, and restart semantics are owned by [`bin/fm-quota-failover-lib.sh`](../bin/fm-quota-failover-lib.sh)'s header.
+`config/secondmate-quota-chain` is not inherited, for the same reason as `config/secondmate-harness`.
+
 ### Per-launch overrides and inherited defaults
 
 An explicit harness argument to `fm-spawn.sh` still overrides either config file for that spawn only.
@@ -1909,7 +1932,7 @@ A home that authenticates Claude through environment credentials on purpose shou
 ### Failures, reporting, and inheritance
 
 A malformed file, a root that is not a readable directory, or a signed-out account refuses the launch and names the file to fix; Firstmate never falls back to the ambient account and never changes a global login or copies a credential.
-The spawn prints the pin as `account=` (plus `account_provider=` for Pi) and records the same fields in the task record, so the session-start digest shows which account each worker launched on.
+The spawn prints the pin as `account=` (plus `account_provider=` for Pi) and records the same fields in the task record, `state/<id>.meta`, which is where to read the account a worker launched on; the session-start digest's lane line does not show it.
 
 Pins are not inherited into secondmate homes: the secondmate's own workers read that home's `config/claude-account` and `config/pi-account` files independently.
 A remote secondmate is launched on its host from its own home's configuration, so create the file in that remote home.
@@ -2912,8 +2935,13 @@ A fail-closed poll that already queued a wake, and a timeout, always print so th
 ## Lane reaper (config/lane-reaper-live)
 
 The watcher poll runs [`bin/fm-lane-reaper.sh`](../bin/fm-lane-reaper.sh) on its own cadence; the script header owns the five joint conditions and the log at `state/lane-reaper.log`.
-It is dry-run by default and ends nothing.
-Creating the file `config/lane-reaper-live` is the explicit flip to live, after a day of dry-run logs; removing it returns to dry-run.
+Agent ending is dry-run by default.
+Creating the file `config/lane-reaper-live` enables agent ending after a day of dry-run logs; removing it disables agent ending.
+
+Closing finished lanes is a separate opt-in, `config/lane-close-live`, which `config/lane-reaper-live` never turns on.
+Without it the reaper only logs the done lanes it would close, and the merge scripts only print the teardown they would run.
+It enables closing independently of agent ending, including immediately after a proven merge in `fm-pr-merge.sh` or `fm-merge-local.sh`, but not a queued merge.
+[`bin/fm-lane-close-lib.sh`](../bin/fm-lane-close-lib.sh) owns the opt-in, commit preservation, after-merge teardown, and leftover-window cleanup; the reaper header owns close eligibility, upstream pushes, and later-scan retries.
 
 ## Relay (.env)
 
@@ -3771,10 +3799,12 @@ FM_BACKEND_TERN_CTL_TIMEOUT=5  # tern-only: seconds bounding each tern ctl call 
 FM_BACKEND_TERN_SUBMIT_POLLS=6  # tern-only: native-state samples across each Enter confirmation budget
 FM_BACKEND_TERN_SUBMIT_MIN_SLEEP=0.6  # tern-only: minimum per-Enter confirmation budget before polling native state after an idle baseline
 CMUX_SOCKET_PASSWORD=   # cmux-only: socket password fallback when config/cmux-socket-password is absent (docs/cmux-backend.md)
-FM_SESSION_START_STATUS_TAIL=5   # state/*.status lines printed per task in the session-start digest; each line is capped by bin/fm-line-cap-lib.sh
-FM_SESSION_START_QUEUED_LIMIT=20   # plain queued backlog rows in the session-start digest; in-flight, held, and blocked rows are never bounded (each prints as one line with its reason cut to about 100 characters) and done rows are never listed
-FM_SESSION_START_REEMIT_STATE_BYTES=15000   # byte budget of the state summary a locked context re-emit prints as FLEET STATE (bin/fm-session-start.sh), its lede and tally included; only its mandatory lines (lede, open items, counts, cut disclosures, tally) print past it, and nonpositive or invalid values fall back to 15000
-FM_SESSION_START_ENDPOINT_TIMEOUT=10   # seconds bounding each per-task endpoint liveness read in the session-start digest (bin/fm-session-start.sh); nonpositive or invalid values fall back to 10; a read that hits the bound or dies becomes that task's own `endpoint: error` line and the digest continues
+FM_SESSION_START_STATUS_TAIL=5   # recent status lines kept per record in the locked context re-emit's receipts (newest first, after the latest event); the normal digest prints one line per lane and per orphan log instead
+FM_SESSION_START_QUEUED_LIMIT=3   # dispatchable-now (ready or plain queued) backlog rows in the session-start digest; in-flight, held, and blocked rows print as one line each bounded by FM_SESSION_START_LIST_LIMIT instead, and done rows are never listed
+FM_SESSION_START_LIST_LIMIT=3   # items shown per digest block (in-flight, held, blocked, ready, meta, orphan, context); each block prints one capped line per item, then a shown/total count with a pointer to the full source
+FM_SESSION_START_DIGEST_BYTES=10240   # whole-digest byte cap; over budget drops whole lowest-priority sections (CONTEXT, then FLEET STATE detail) for one-line pointers, never a mid-line cut
+FM_SESSION_START_REEMIT_STATE_BYTES=3500   # byte budget of the state summary a locked context re-emit prints as FLEET STATE (bin/fm-session-start.sh), its lede and tally included; only its mandatory lines (lede, open items, counts, cut disclosures, tally) print past it, and nonpositive or invalid values fall back to 3500
+FM_SESSION_START_ENDPOINT_TIMEOUT=10   # seconds bounding each per-task endpoint liveness read in the session-start digest (bin/fm-session-start.sh); nonpositive or invalid values fall back to 10; a read that hits the bound or dies becomes that lane's own `endpoint: error` field and the digest continues
 FM_BACKLOG_ROW_TIMEOUT_SECS=10   # seconds bounding each backlog row read (bin/fm-backlog-transition-lib.sh) and the tasks-axi replay of each captain-hold Done-archive row (bin/fm-captain-hold.sh, which stops with 124 on a replay timeout); the archive scan itself is not bounded; nonpositive or invalid values fall back to 10; the first backlog read bound hit latches the sweep so later reads return immediately, each still naming its own item
 FM_BOOTSTRAP_DETECT_ONLY=0   # internal/read-only session-start mode: skip bootstrap's mutating sweeps and print advisory TANGLE wording
 FM_BOOTSTRAP_NETWORK=all   # internal session-start phase split: all, skip (local steps only), or only (network steps only); see bin/fm-bootstrap.sh
@@ -3889,7 +3919,7 @@ FM_STREAM_SILENT_MAX_SECS=         # opt-in Pi worker foreground model-stream si
 FM_PAUSE_RESURFACE_SECS=14400      # four hours between bounded rechecks of a declared external wait or verified captain-held transfer, repeated new-hash stale alarms for an ordinary crew task with an open backlog captain call, and repeated first-sight alarms from an otherwise-unclassifiable pane whose recovery-grade endpoint probe proves its agent alive and whose own status log or task worktree was written within FM_STALE_ESCALATE_SECS (without that progress evidence every new hash still surfaces immediately); a structured until time can make an external-wait recheck occur sooner but cannot extend this bound; this includes a live idle pane after its first inconclusive stale wake, a provably-working pane whose own unelapsed declared wait, backlog captain hold, or, where config/wedge-defer-worker-wait or config/wedge-defer-parked-gate arms it, its worker's own still-open `blocked:` or `needs-decision:` line or unanswered supervisor-owed validation gate, or, where config/wedge-defer-validating arms it, attributed validation run that is running or fixing, defers its FM_STALE_ESCALATE_SECS escalation, and a live busy pane past FM_BUSY_TURN_MAX_SECS, while the away-mode daemon uses the same setting and ages its window against the crew's own latest status line rather than pane busy state; set it in config/watch.env for durable non-Relay tuning of watchers started through bin/fm-watch-arm.sh, while the Codex checkpoint route with no config/supervision-host and the away-mode daemon start the watcher directly and use the default; a captain-held transfer or backlog captain hold is never rechecked while the away-posture record exists, while an armed validation gate awaiting the supervisor's decision keeps this recheck in either posture
 FM_PAUSE_UNDATED_MAX_SECS=86400   # seconds before an undated worker pause becomes overdue where config/pause-ceiling arms the pause ceiling; zero or invalid values use 86400; see "Pause ceiling (config/pause-ceiling)" above
 FM_SECONDMATE_WAKE_STALL_SECS=180  # minimum interval with no change of the oldest actionable foreign wake-queue row (it advances as the mate drains, and a queue reprovisioned under the same task id starts a fresh interval at whatever sequence it restarts) before an endpoint-recorded local secondmate produces one durable parent wake-loop-stall notification for that no-progress episode; a mate that is provably inside an active turn (an exact busy verdict) does not escalate until that same no-progress interval reaches FM_BUSY_TURN_MAX_SECS above; a mate whose busy class is exactly idle, whose agent is alive, and whose composer is not pending is rung once so its own home can drain, and the parent notification is withheld until that same row stays frozen for another stall interval; unknown or ring-unsafe panes keep the parent alarm; declared external-wait pause rows and deferred secondmate-outcome rows are excluded, and zero or invalid values use 180
-FM_SECONDMATE_LIVENESS_SECS=60   # seconds between watcher probes of each registered secondmate's recorded endpoint; bin/fm-secondmate-liveness-lib.sh owns recovery actions and refusal rules; zero or invalid values use 60
+FM_SECONDMATE_LIVENESS_SECS=60   # seconds between watcher probes of each registered secondmate's recorded endpoint through bin/fm-secondmate-liveness-lib.sh, which relaunches only a positively `dead` or `missing` endpoint through the ordinary guarded fm-spawn.sh --secondmate path and emits exactly one check wake per relaunch; zero or invalid values use 60
 FM_SECONDMATE_LIVENESS_TIMEOUT=120   # seconds allowed separately for a watcher-driven relaunch's per-home lock wait and its spawn execution; a lock-wait timeout skips recovery without touching the endpoint or recording an attempt; zero or invalid values use 120
 FM_SECONDMATE_LIVENESS_MAX_ATTEMPTS=3   # automatic relaunch attempts allowed per mate inside the window before the watcher parks auto-relaunch behind state/.secondmate-relaunch-bound-<id> and escalates once; a later live probe clears the marker and restores the full attempt budget (the ledger keeps its history behind a `rearmed` row); zero or invalid values use 3
 FM_SECONDMATE_LIVENESS_WINDOW_SECS=3600   # window the relaunch bound counts state/.secondmate-relaunch-<id> attempt lines over; the file is also the durable per-mate relaunch record; zero or invalid values use 3600

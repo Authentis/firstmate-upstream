@@ -222,6 +222,13 @@
 #                          budget and is parked until a probe reads it live
 #                          again (FM_SECONDMATE_LIVENESS_MAX_ATTEMPTS and
 #                          FM_SECONDMATE_LIVENESS_WINDOW_SECS)
+#   check: secondmate <id> quota ... | still shows a provider quota error ...
+#          | returned to chain link 0 ...
+#                          a live mate with a configured quota chain showed a
+#                          provider quota error past its window, exhausted its
+#                          chain, has a malformed chain, or its quota cleared
+#                          long enough to return; the failover library owns the
+#                          contract (bin/fm-quota-failover-lib.sh)
 # For normal supervision, resume the session-start primary-harness protocol
 # after each printed reason. Direct duplicate invocations of this script still
 # no-op through the watcher singleton lock. A live holder whose beacon is stale
@@ -333,6 +340,8 @@ WATCH_HOME_EXISTED=0
 # and wake emission (secondmate_liveness_tick below).
 # shellcheck source=/dev/null # Analyzed separately as a canonical lint root.
 . "$SCRIPT_DIR/fm-secondmate-liveness-lib.sh"
+# shellcheck source=bin/fm-quota-failover-lib.sh
+. "$SCRIPT_DIR/fm-quota-failover-lib.sh"
 
 WATCH_LOCK="$STATE/.watch.lock"
 WATCH_PATH="$SCRIPT_DIR/fm-watch.sh"
@@ -1572,6 +1581,17 @@ secondmate_liveness_run() {
     esac
     [ -z "$reason" ] \
       || published="${published}wake"$'\t'"$id"$'\t'"$notify_key"$'\t'"$reason"$'\n'
+    # A live mate can still be wedged on an exhausted provider pool; the
+    # failover library owns that check and restarts through the persist-first
+    # restart owner. It runs while this mate's liveness lock is held, so no
+    # other sweep can probe the endpoint mid-relaunch and kill it.
+    if [ "$FM_SM_LIVE_STATUS" = alive ] && [ -z "$err" ]; then
+      if ! fm_quota_failover_tick "$meta" "$id"; then
+        err=$FM_QF_REPORT
+      elif [ -n "$FM_QF_REPORT" ]; then
+        published="${published}wake"$'\t'"$id"$'\t'"secondmate-quota-$id-$now"$'\t'"$FM_QF_REPORT"$'\n'
+      fi
+    fi
     fm_secondmate_liveness_unlock "$id"
     if [ -n "$err" ]; then
       triage_log "secondmate $id liveness error: $err" || true
@@ -3756,7 +3776,7 @@ run_check_process() {
     exec gtimeout "$CHECK_TIMEOUT" bash "$c" "$@"
   else
     # shellcheck disable=SC2016  # single quotes are deliberate: Perl expands its own variables.
-    exec perl -e 'my $t = shift; my $owned = shift; my $pid = fork; die "fork failed" unless defined $pid; if (!$pid) { setpgrp(0, 0) unless $owned; exec @ARGV } my $group = $owned ? getpgrp(0) : $pid; my $stop = sub { $SIG{HUP} = $SIG{INT} = $SIG{TERM} = "IGNORE"; kill "TERM", -$group; select undef, undef, undef, 0.2; kill "KILL", $owned ? $pid : -$group; waitpid $pid, 0; exit 124 }; local $SIG{ALRM} = $stop; local $SIG{HUP} = $stop; local $SIG{INT} = $stop; local $SIG{TERM} = $stop; alarm $t; waitpid $pid, 0; exit($? >> 8)' "$CHECK_TIMEOUT" "${FM_CHECK_OWNED_GROUP:-0}" bash "$c" "$@"
+    exec perl -e 'my $t = shift; my $owned = shift; my $pid = fork; die "fork failed" unless defined $pid; if (!$pid) { setpgrp(0, 0) unless $owned; exec @ARGV } my $group = $owned ? getpgrp(0) : $pid; my $stop = sub { $SIG{HUP} = $SIG{INT} = $SIG{TERM} = "IGNORE"; kill "TERM", -$group; select undef, undef, undef, 0.2; kill "KILL", $owned ? $pid : -$group; waitpid $pid, 0; exit 124 }; local $SIG{ALRM} = $stop; local $SIG{HUP} = $stop; local $SIG{INT} = $stop; local $SIG{TERM} = $stop; alarm $t; waitpid $pid, 0; my $status = $?; exit(($status & 127) ? 128 + ($status & 127) : ($status >> 8))' "$CHECK_TIMEOUT" "${FM_CHECK_OWNED_GROUP:-0}" bash "$c" "$@"
   fi
 }
 
@@ -4713,11 +4733,12 @@ while :; do
   fi
   watcher_checkpoint
 
-  # Lane reaper: self-throttled; dry-run unless config/lane-reaper-live exists.
-  # Ends only idle done/paused agents, through fm-control (bin/fm-lane-reaper.sh).
+  # Lane reaper: self-throttled; agent ending needs config/lane-reaper-live.
+  # Ends only idle done/paused agents, through fm-control; closes done lanes only
+  # under config/lane-close-live (bin/fm-lane-reaper.sh, bin/fm-lane-close-lib.sh).
   reaper_flag=
   [ ! -f "$FM_HOME/config/lane-reaper-live" ] || reaper_flag=--live
-  env -u FM_REAPER_LIVE -u FM_REAPER_NOW -u FM_REAPER_FORCE -u FM_REAPER_IDLE_SECS \
+  env -u FM_REAPER_LIVE -u FM_LANE_CLOSE_TEARDOWN -u FM_REAPER_NOW -u FM_REAPER_FORCE -u FM_REAPER_IDLE_SECS \
     -u FM_REAPER_QUIET_SECS -u FM_REAPER_CONTROL -u FM_REAPER_CREW_STATE -u FM_REAPER_CPU_CMD \
     FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     "$SCRIPT_DIR/fm-lane-reaper.sh" scan $reaper_flag >/dev/null 2>&1 || true

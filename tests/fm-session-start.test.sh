@@ -13,11 +13,17 @@
 #     read-once contract precedes both
 #   - context-aware next-step guidance for read-only, AFK, X mode, and normal
 #     watcher ownership
-#   - status-tail bounding, default and FM_SESSION_START_STATUS_TAIL override
-#   - the per-line status-tail cap and its truncation marker
-#   - startup backlog composition: done rows dropped, every in-flight/held/
-#     blocked row kept whole, the dispatchable queued listing bounded with an
-#     exact disclosed remainder
+#   - one `--- id ---` line per meta record under way (bounded to
+#     FM_SESSION_START_LIST_LIMIT=3 with a shown/total disclosure), carrying
+#     kind, endpoint, and one capped status line with the full log path
+#   - a lane prints only its last status event (past continuation prose and
+#     trailing blanks), capped with a truncation marker;
+#     FM_SESSION_START_STATUS_TAIL bounds the re-emit receipt tail instead,
+#     whose lines carry the same cap
+#   - startup backlog composition: done rows dropped, in-flight/held/blocked
+#     title lines bounded with one `id | state | reason` row each, an
+#     over-long hold reason cut at 100 chars with an ellipsis, the
+#     dispatchable queued listing bounded with an exact disclosed remainder
 #   - orphan status logs whose task meta has already disappeared
 #   - per-task endpoint-liveness lines for a live and a dead recorded target,
 #     tmux and herdr both
@@ -124,7 +130,8 @@ SH
 # queued, and the dispatchable ready set) and REFUSES anything the recovery
 # listing must never ask for: a body field, an unfiltered whole-backlog listing,
 # or done rows. FM_FAKE_TASKS_AXI_READY sizes the ready set so the queued bound
-# can be driven past its limit.
+# can be driven past its limit, and FM_FAKE_TASKS_AXI_HELD_REASON replaces the
+# held row's reason field so the reason bound can be driven past its own.
 make_fake_tasks_axi_compact() {
   local fakebin=$1
   cat > "$fakebin/tasks-axi" <<'SH'
@@ -133,6 +140,7 @@ set -u
 log=${FM_FAKE_TASKS_AXI_LOG:-}
 [ -n "$log" ] && printf '%s\n' "$*" >> "$log"
 ready_count=${FM_FAKE_TASKS_AXI_READY:-2}
+held_reason=${FM_FAKE_TASKS_AXI_HELD_REASON:-captain choice pending}
 require_file() {
   case "$*" in *'--file '*) return 0 ;; esac
   printf '%s\n' 'missing explicit backlog file' >&2
@@ -140,7 +148,7 @@ require_file() {
 }
 task_header() {
   printf 'count: %s\n' "$1"
-  printf 'tasks[%s]{id,state,kind,repo,title,blocked_by,hold_kind,hold_reason}:\n' "$1"
+  printf 'tasks[%s]{id,state,kind,repo,title,blocked_by,hold_kind,hold_reason,hold_until}:\n' "$1"
 }
 list_help() {
   printf 'help[1]:\n'
@@ -192,15 +200,15 @@ case "${1:-}" in
         ;;
       *'--state in_flight'*)
         task_header 1
-        printf '%s\n' '  compact-startup,in_flight,ship,firstmate,Compact startup digest,none,captain,captain choice pending'
+        printf '%s\n' '  compact-startup,in_flight,ship,firstmate,Compact startup digest,none,captain,captain choice pending,"-"'
         ;;
       *'--state held'*)
         task_header 1
-        printf '%s\n' '  held-queued,queued,ship,firstmate,Held queued work,none,captain,captain choice pending'
+        printf '  held-queued,queued,ship,firstmate,Held queued work,none,captain,%s,2026-11-01\n' "$held_reason"
         ;;
       *'--state queued'*'--blocked'*)
         task_header 1
-        printf '%s\n' '  blocked-followup,queued,scout,firstmate,Follow compact startup,compact-startup,"-","-"'
+        printf '%s\n' '  blocked-followup,queued,scout,firstmate,Follow compact startup,compact-startup,"-","-","-"'
         ;;
       *)
         printf '%s\n' 'startup recovery must not request an unfiltered whole-backlog listing' >&2
@@ -1257,11 +1265,11 @@ EOF
 }
 
 # A crewmate writes its own status lines, so nothing upstream bounds their
-# length: an observed one ran 865 characters. The tail is a wake-EVENT view
-# whose full log path is printed beside it, so a long line is cut, marked, and
-# left recoverable rather than allowed to scale the digest with fleet load.
+# length: an observed one ran 865 characters. The line is a wake-EVENT view
+# whose full log the section names, so a long line is cut, marked, and left
+# recoverable rather than allowed to scale the digest with fleet load.
 test_status_tail_line_cap() {
-  local rec root home fakebin out lede longest capped tail_section
+  local rec root home fakebin out lede lane last
   rec=$(new_world status-line-cap)
   IFS='|' read -r root home fakebin <<EOF
 $rec
@@ -1278,6 +1286,8 @@ EOF
     awk 'BEGIN { while (i++ < 400) printf " padding" }'
     printf '\n'
   } > "$home/state/task-cap.status"
+  printf 'window=fm-sess:live\nkind=ship\n' > "$home/state/task-short.meta"
+  printf 'working: short line kept whole\n' > "$home/state/task-short.status"
 
   out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
 
@@ -1295,7 +1305,7 @@ EOF
 }
 
 test_orphan_status_logs_are_printed() {
-  local rec root home fakebin out matched_count orphan_count
+  local rec root home fakebin out matched_count orphan_count lede orphan_line
   rec=$(new_world orphan-status)
   IFS='|' read -r root home fakebin <<EOF
 $rec
@@ -1321,7 +1331,21 @@ EOF
   [ "$matched_count" -eq 1 ] || fail "matched status log was printed $matched_count times: $out"
   [ "$orphan_count" -eq 1 ] || fail "orphan status log was printed $orphan_count times: $out"
 
-  pass "orphan status logs are printed once with bounded tails"
+  lede='needs-decision: [key=orphan-cap] pick the rendering strategy'
+  {
+    printf '%s' "$lede"
+    awk 'BEGIN { while (i++ < 400) printf " padding" }'
+    printf '\n'
+  } >> "$home/state/task-orphan.status"
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  orphan_line=$(printf '%s\n' "$out" | grep -F -- '--- task-orphan ---' | head -1)
+  [ -n "$orphan_line" ] || fail "an over-long orphan status hid the orphan line: $out"
+  [ "${#orphan_line}" -le 220 ] || fail "an orphan line ran ${#orphan_line} characters past the 220-character cap: $orphan_line"
+  assert_contains "$orphan_line" " [truncated]" "an over-long orphan status event was not cut with the shared marker"
+  assert_not_contains "$orphan_line" "padding padding" "an over-long orphan status event leaked past the event cap"
+  assert_contains "$orphan_line" "$home/state/task-orphan.status" "a capped orphan line dropped the full log path"
+
+  pass "orphan status logs print one capped line each with the full log path"
 }
 
 # --- session-start secondmate recovery boundary -----------------------------
@@ -1609,7 +1633,7 @@ EOF
   assert_contains "$out" "endpoint: alive (backend=herdr window=sess:p-live)" \
     "the digest did not continue past the killed read to the next task"
   assert_contains "$out" "working: doomed task marker" \
-    "the doomed task's status tail was lost along with its endpoint read"
+    "the doomed task's last status line was lost along with its endpoint read"
   assert_contains "$out" "$(printf '\nCONTEXT\n')" \
     "a killed endpoint read cost the digest its context section"
   assert_contains "$out" "NEXT STEP" \
@@ -2179,6 +2203,7 @@ EOF
   make_fake_toolchain "$fakebin"
   make_fake_tasks_axi_compact "$fakebin"
   make_fake_ps_claude "$fakebin"
+  make_fake_tmux "$fakebin" "fm-sess:compact"
   write_long_body_backlog "$home/data/backlog.md"
   mkdir -p "$home/projects/firstmate"
   printf 'window=fm-sess:compact\nworktree=%s\nproject=firstmate\nkind=ship\n' "$home/projects/firstmate" \
@@ -2216,11 +2241,11 @@ EOF
   # The fake refuses a body field, an unfiltered listing, and a done listing, so
   # a clean render already proves those were never asked for; pin the group
   # filters the listing is built from.
-  assert_grep "--state in_flight --fields blocked_by,hold_kind,hold_reason" "$log" \
+  assert_grep "--state in_flight --fields blocked_by,hold_kind,hold_reason,hold_until" "$log" \
     "session start did not ask tasks-axi for the in-flight group"
-  assert_grep "--state held --fields blocked_by,hold_kind,hold_reason" "$log" \
+  assert_grep "--state held --fields blocked_by,hold_kind,hold_reason,hold_until" "$log" \
     "session start did not ask tasks-axi for the held group"
-  assert_grep "--state queued --blocked --fields blocked_by,hold_kind,hold_reason" "$log" \
+  assert_grep "--state queued --blocked --fields blocked_by,hold_kind,hold_reason,hold_until" "$log" \
     "session start did not ask tasks-axi for the blocked queued group"
   assert_grep "ready --file $home/data/backlog.md" "$log" \
     "session start did not ask tasks-axi for the dispatchable queued set"

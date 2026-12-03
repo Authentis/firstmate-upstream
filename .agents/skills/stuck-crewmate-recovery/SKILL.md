@@ -51,6 +51,7 @@ That relaunch proves the endpoint is destroyed before it rebinds, so a Herdr ser
 On tmux, whose task record carries no socket identity, the proof comes from the agent: a process still naming the task or working in its worktree, or any unreadable read, makes both `exit` and `relaunch` refuse.
 On T3 Code there is no replacement relaunch: the thread keeps its conversation, so a turn or provider change continues the same agent; preserve the task record and worktree and follow [`docs/t3code-backend.md`](../../../docs/t3code-backend.md#restart-and-liveness-behavior) instead of trying to respawn it.
 Do not work around these refusals by respawning; preserve the recorded task and follow the backend's recovery contract.
+A task with no record left, only a preserved head, is attached with `bin/fm-spawn.sh`'s `--attach-branch`/`--attach-head`/`--attach-bundle` rather than a fresh branch.
 That reclaim is the owning home's operation only, and a secondmate is the one exception: recover it through `bin/fm-spawn.sh <id> --secondmate` as above.
 Do not use a fresh generic spawn while the recorded worktree is unaccounted for, because allocating another worktree can split one task across two copies.
 If the worktree or ownership cannot be reconciled safely, leave all state intact and report the task failed or blocked with the conflicting evidence.
